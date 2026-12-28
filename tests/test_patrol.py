@@ -66,3 +66,28 @@ def test_sdk_and_mcp_cannot_approve():
     from src import mcp_server, main
     assert not hasattr(mcp_server, "cyberpetrol_apply_gitignore_fix")
     assert not hasattr(main, "apply_approved_gitignore_fix")
+
+def test_deep_mode_turns_on_repository_and_code_checks(monkeypatch):
+    project = sample()
+    (project / "bind.py").write_text("ip = '0.0.0.0'", encoding="utf-8")
+    calls = []
+
+    def github(username, limit, deep):
+        calls.append((username, limit, deep))
+        return '{"status":"complete","checked_repos":1,"inspected_repos":1}'
+
+    monkeypatch.setattr(operations, "audit_github_account", github)
+    monkeypatch.setattr(operations, "audit_all_sns_targets", lambda: '{"status":"not_configured"}')
+    res = run_patrol(username="demo", mode="deep")
+    assert calls == [("demo", 0, True)]
+    assert res["status"] == "partial"
+    data = json.loads(Path(res["details_path"]).read_text(encoding="utf-8"))
+    assert data["details"]["local"]["total_summary"]["LOW"] == 1
+
+
+def test_incremental_patrol_resumes():
+    project = sample()
+    (project / "next.py").write_text("pass", encoding="utf-8")
+    opts = dict(mode="incremental", max_files_per_project=1, local_only=True)
+    assert run_patrol(**opts)["status"] == "partial"
+    assert run_patrol(**opts)["status"] == "complete"

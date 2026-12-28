@@ -1,8 +1,11 @@
 """GitHub 계정 및 저장소 보안 감사 도구 (gh CLI 우선 + GitHub REST API 폴백)."""
 
 import json
+import re
 import shutil
 import subprocess
+from urllib.parse import quote
+
 import httpx
 
 from src.config import Config
@@ -29,17 +32,18 @@ def _gh_api_json(endpoint: str) -> tuple[bool, dict | list | str]:
         return False, "gh CLI 미설치"
     try:
         proc = subprocess.run(
-            ["gh", "api", endpoint],
+            ["gh", "api", "--hostname", "github.com", endpoint],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=15,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return True, json.loads(proc.stdout)
-        return False, (proc.stderr or proc.stdout or "gh api 실패").strip()
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-        return False, str(exc)
+        return False, "gh API 조회 실패"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False, "gh 응답 처리 실패"
 
 
 def _http_api_json(endpoint: str) -> tuple[bool, dict | list | str]:
@@ -56,9 +60,9 @@ def _http_api_json(endpoint: str) -> tuple[bool, dict | list | str]:
             resp = client.get(url, headers=headers)
             if resp.status_code == 200:
                 return True, resp.json()
-            return False, f"HTTP {resp.status_code}: {resp.text[:200]}"
-    except httpx.HTTPError as exc:
-        return False, str(exc)
+            return False, f"HTTP {resp.status_code}"
+    except (httpx.HTTPError, ValueError):
+        return False, "REST 응답 처리 실패"
 
 
 def _github_get(endpoint: str) -> tuple[bool, dict | list | str, str]:
@@ -73,163 +77,248 @@ def _github_get(endpoint: str) -> tuple[bool, dict | list | str, str]:
     return False, f"gh 오류({data}) / REST 오류({data2})", "failed"
 
 
-def audit_github_account(username: str = "", limit: int = 30) -> str:
-    """GitHub 계정의 전체 저장소 공개/비공개 현황과 기본 보안 상태를 감사합니다."""
-    target_user = (username or Config.GITHUB_USERNAME).strip()
-    if not target_user:
-        return json.dumps({"error": "GITHUB_USERNAME이 설정되지 않았습니다."}, ensure_ascii=False)
+def _valid_slug(owner: str, name: str) -> bool:
+    return bool(
+        re.fullmatch(r"[a-zA-Z0-9_-]+", owner)
+        and re.fullmatch(r"[a-zA-Z0-9._-]+", name)
+        and name not in (".", "..")
+    )
 
-    # gh CLI 인증 시 본인 비공개 저장소까지 포함(/user/repos), 아니면 공개 저장소(/users/{user}/repos)
-    ok, data, auth_mode = _github_get(f"user/repos?per_page={limit}&sort=updated")
-    if not ok or not isinstance(data, list):
-        ok, data, auth_mode = _github_get(f"users/{target_user}/repos?per_page={limit}&sort=updated")
 
-    if not ok or not isinstance(data, list):
-        return json.dumps(
-            {
-                "username": target_user,
-                "auth_mode": auth_mode,
-                "error": str(data),
-                "recommendation": "`gh auth login`으로 로그인하거나 .env에 읽기 전용 GITHUB_TOKEN을 설정하세요.",
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+def _owned_name(data: dict, target: str) -> str | None:
+    """응답의 전체 이름과 소유자를 요청한 계정에 대조합니다."""
+    if not isinstance(data, dict) or not isinstance(data.get("full_name"), str):
+        return None
+    owner, _, name = data["full_name"].partition("/")
+    details = data.get("owner", {})
+    if not isinstance(details, dict) or not _valid_slug(owner, name):
+        return None
+    if owner.lower() != target.lower() or str(details.get("login", owner)).lower() != target.lower():
+        return None
+    if str(data.get("name", name)).lower() != name.lower():
+        return None
+    return name
 
-    repos_summary: list[dict] = []
-    public_count = 0
-    private_count = 0
-    warnings: list[str] = []
 
-    for repo in data:
-        is_private = bool(repo.get("private", False))
-        if is_private:
-            private_count += 1
-        else:
-            public_count += 1
+def _list_owned(target: str, limit: int, result: dict) -> None:
+    """인증 계정이 대상과 같을 때만 본인 목록을 사용하고, 조회 한도와 실패를 표시합니다."""
+    ok, identity, session = _github_get("user")
+    owned = bool(
+        ok and isinstance(identity, dict) and session != "rest_api_public"
+        and str(identity.get("login", "")).lower() == target.lower()
+    )
+    page_size = min(100, limit + 1) if limit else 100
+    page = 1
+    seen = set()
+    repos = result["repositories"]
+    warnings = result["warnings"]
+    while True:
+        base = "user/repos?affiliation=owner" if owned else f"users/{target}/repos?type=owner"
+        endpoint = f"{base}&sort=updated&per_page={page_size}&page={page}"
+        ok, items, mode = _github_get(endpoint)
+        if not ok or not isinstance(items, list) or (owned and mode != session):
+            if page == 1 and owned:
+                owned = False
+                continue
+            if page == 1:
+                result.update(status="failed", error="GitHub 저장소 목록을 조회하지 못했습니다.")
+            else:
+                result.update(status="partial", truncated=True)
+                warnings.append(f"{page}번째 목록을 조회하지 못해 이전 페이지까지만 집계했습니다.")
+            return
+        if page == 1:
+            result.update(auth_mode=mode, access_scope="owned" if owned else "public_only")
+            if not owned:
+                warnings.append("대상 계정의 공개 저장소만 확인했습니다. 비공개 저장소는 미확인입니다.")
+                result["status"] = "partial"
+            elif isinstance(identity.get("owned_private_repos"), int):
+                result["expected_private_repos"] = identity["owned_private_repos"]
 
-        full_name = repo.get("full_name", "")
-        default_branch = repo.get("default_branch", "main")
-        has_wiki = bool(repo.get("has_wiki", False))
-        archived = bool(repo.get("archived", False))
+        before = len(repos)
+        for item in items:
+            name = _owned_name(item, target)
+            if (not name or name.lower() in seen or not isinstance(item.get("private"), bool)
+                    or (item["private"] and not owned)):
+                result["status"] = "partial"
+                result["excluded_repos"] += 1
+                continue
+            if limit and len(repos) >= limit:
+                result.update(status="partial", truncated=True)
+                warnings.append(f"조회 한도 {limit}개에 도달했습니다. 전체 페이지는 limit=0을 사용하세요.")
+                return
+            seen.add(name.lower())
+            visibility = "private" if item["private"] else "public"
+            result[f"{visibility}_repos"] += 1
+            repos.append({
+                "full_name": item["full_name"],
+                "visibility": visibility,
+                "default_branch": item.get("default_branch"),
+                "archived": bool(item.get("archived")),
+                "updated_at": item.get("updated_at"),
+                "open_issues_count": item.get("open_issues_count"),
+                "url": item.get("html_url"),
+            })
+            if not item["private"] and not item.get("archived") and item.get("has_wiki"):
+                warnings.append(f"[LOW] 공개 저장소 {item['full_name']}의 Wiki 기능이 활성화되어 있습니다.")
 
-        repos_summary.append({
-            "full_name": full_name,
-            "visibility": "private" if is_private else "public",
-            "default_branch": default_branch,
-            "archived": archived,
-            "updated_at": repo.get("updated_at"),
-            "open_issues_count": repo.get("open_issues_count", 0),
-            "url": repo.get("html_url"),
-        })
+        if len(items) < page_size:
+            return
+        if len(repos) == before:
+            result.update(status="partial", truncated=True)
+            warnings.append("목록에 새로운 대상이 없어 페이지 조회를 중단했습니다.")
+            return
+        page += 1
 
-        if not is_private and not archived and has_wiki:
-            warnings.append(f"[LOW] 공개 저장소 `{full_name}`의 Wiki 기능이 활성화되어 있습니다.")
 
+def audit_github_account(username: str = "", limit: int = 30, deep: bool = False) -> str:
+    """대상 계정 소유 저장소를 조회합니다. limit=0은 전체 페이지, deep은 개별 정밀 검사입니다."""
+    target = (username or Config.GITHUB_USERNAME).strip()
     result = {
-        "username": target_user,
-        "auth_mode": auth_mode,
-        "checked_repos": len(repos_summary),
-        "public_repos": public_count,
-        "private_repos": private_count,
-        "warnings": warnings[:20],
-        "repositories": repos_summary,
+        "username": target, "status": "complete", "auth_mode": None, "access_scope": None,
+        "limit": limit, "deep": deep, "truncated": False, "excluded_repos": 0,
+        "checked_repos": 0, "inspected_repos": 0, "public_repos": 0, "private_repos": 0,
+        "repositories": [], "repository_audits": [], "warnings": [],
     }
-    return json.dumps(result, indent=2, ensure_ascii=False)
+    if not target:
+        result.update(status="not_configured", error="GITHUB_USERNAME이 설정되지 않았습니다.")
+    elif not _valid_slug(target, "repo") or type(limit) is not int or limit < 0:
+        result.update(status="failed", error="GitHub 계정명과 조회 한도(0 이상)를 확인하세요.")
+    else:
+        _list_owned(target, limit, result)
+        result["checked_repos"] = len(result["repositories"])
+        if result["excluded_repos"]:
+            result["warnings"].append("대상 불일치, 중복 또는 불완전한 저장소 항목은 제외했습니다.")
+        if result.get("expected_private_repos", 0) > result["private_repos"] and not result["truncated"]:
+            result["status"] = "partial"
+            result["warnings"].append("확인 가능한 비공개 저장소가 계정의 보유 수보다 적습니다.")
+        if deep:
+            for info in result["repositories"]:
+                owner, name = info["full_name"].split("/")
+                audit = json.loads(audit_github_repository(owner, name))
+                result["repository_audits"].append(audit)
+                if audit.get("status") in ("complete", "partial"):
+                    result["inspected_repos"] += 1
+                if audit.get("status") != "complete":
+                    result["status"] = "partial"
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+def _directory(path: str) -> dict[str, str] | None:
+    """불완전한 목록만 보고 파일이 없다고 판정하지 않습니다."""
+    ok, items, _ = _github_get(path)
+    if not ok or not isinstance(items, list) or len(items) >= 1000:
+        return None
+    entries = {}
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            return None
+        entries[item["name"]] = item.get("type", "file")
+    return entries
+
+
+def _security_policy(base: str, root: dict) -> bool | None:
+    """저장소 자체의 정책 문서 위치를 확인합니다. 계정 공통 정책은 별개입니다."""
+    unknown = False
+    for folder in ("", ".github", "docs"):
+        if folder and root.get(folder) != "dir":
+            continue
+        entries = _directory(f"{base}/contents/{folder}") if folder else root
+        if entries is None:
+            unknown = True
+        elif any(name.lower() == "security.md" and kind == "file" for name, kind in entries.items()):
+            return True
+    return None if unknown else False
 
 
 def audit_github_repository(owner: str, repo: str) -> str:
-    """특정 GitHub 저장소의 민감 파일 노출, 보안 설정(Dependabot/CI/브랜치보호), 최근 Actions 실패를 정밀 감사합니다."""
-    repo_slug = f"{owner}/{repo}"
-    ok, meta, auth_mode = _github_get(f"repos/{repo_slug}")
-    if not ok or not isinstance(meta, dict):
-        return json.dumps({"repository": repo_slug, "error": str(meta)}, ensure_ascii=False)
+    """저장소 루트, 보안 업데이트, 기본 브랜치 보호, 최근 Actions 결과를 독립적으로 검사합니다."""
+    slug = f"{owner}/{repo}"
+    base = f"repos/{slug}"
+    if not _valid_slug(owner, repo):
+        return json.dumps({"status": "failed", "error": "저장소 이름을 확인하세요."}, ensure_ascii=False)
+    ok, meta, mode = _github_get(base)
+    if (not ok or (_owned_name(meta, owner) or "").lower() != repo.lower()
+            or not isinstance(meta.get("private"), bool)):
+        return json.dumps({
+            "status": "failed", "repository": slug, "error": "요청한 저장소의 정보를 확인할 수 없습니다.",
+        }, ensure_ascii=False)
 
-    default_branch = meta.get("default_branch", "main")
-    is_private = bool(meta.get("private", False))
-    findings: list[dict] = []
+    branch = meta.get("default_branch")
+    findings = []
+    unknown = []
 
-    # 1. 저장소 루트 파일 목록 점검
-    ok_contents, contents, _ = _github_get(f"repos/{repo_slug}/contents")
-    root_names: set[str] = set()
-    if ok_contents and isinstance(contents, list):
-        for item in contents:
-            name = str(item.get("name", ""))
-            lower = name.lower()
-            root_names.add(lower)
-            if lower in SENSITIVE_REPO_FILES or lower.endswith((".pem", ".key", ".p12")):
-                findings.append({
-                    "severity": "CRITICAL",
-                    "rule": "저장소 루트에 민감 파일이 커밋되어 있음",
-                    "evidence": name,
-                    "recommendation": "즉시 해당 파일의 키/자격증명을 폐기·재발급하고 Git 이력에서 제거하세요.",
-                })
-
-    if ".gitignore" not in root_names:
+    def record(severity, rule, evidence, recommendation):
         findings.append({
-            "severity": "HIGH",
-            "rule": ".gitignore 파일 누락",
-            "evidence": "루트에 .gitignore 없음",
-            "recommendation": "언어/프레임워크에 맞는 .gitignore와 .env 차단 규칙을 추가하세요.",
-        })
-    if "security.md" not in root_names and not is_private:
-        findings.append({
-            "severity": "LOW",
-            "rule": "공개 저장소에 SECURITY.md 보안 정책 누락",
-            "evidence": "SECURITY.md 없음",
-            "recommendation": "취약점 제보 절차를 담은 SECURITY.md 추가를 권장합니다.",
+            "severity": severity, "rule": rule,
+            "evidence": evidence, "recommendation": recommendation,
         })
 
-    # 2. .github 하위 보안 자동화(dependabot.yml, workflows) 확인
-    ok_gh_dir, gh_items, _ = _github_get(f"repos/{repo_slug}/contents/.github")
-    gh_names = {str(i.get("name", "")).lower() for i in gh_items} if ok_gh_dir and isinstance(gh_items, list) else set()
-    if "dependabot.yml" not in gh_names and "dependabot.yaml" not in gh_names:
-        findings.append({
-            "severity": "MEDIUM",
-            "rule": "Dependabot 자동 보안 업데이트 미설정",
-            "evidence": ".github/dependabot.yml 없음",
-            "recommendation": "의존성 취약점 자동 PR을 위해 .github/dependabot.yml을 구성하세요.",
-        })
+    root = _directory(f"{base}/contents")
+    policy = None
+    if root is None:
+        unknown.append("root_contents")
+    else:
+        for filename, kind in root.items():
+            name = filename.lower()
+            if kind == "file" and (name in SENSITIVE_REPO_FILES or name.endswith((".pem", ".key", ".p12"))):
+                record("CRITICAL", "저장소 루트에 민감 파일명 발견", filename,
+                       "내용을 안전하게 확인하고 노출된 자격 증명을 교체하세요.")
+        if root.get(".gitignore") != "file":
+            record("HIGH", "루트 .gitignore 파일 누락", "루트 목록에서 미확인",
+                   "민감 파일의 Git 제외 정책을 확인하세요.")
+        if not meta["private"]:
+            policy = _security_policy(base, root)
+            if policy is None:
+                unknown.append("security_policy")
+            elif not policy:
+                record("LOW", "저장소 내 SECURITY.md 없음", "루트, .github, docs 위치 확인",
+                       "계정 공통 정책 또는 저장소 제보 절차를 확인하세요.")
 
-    # 3. 기본 브랜치 보호 규칙 확인
-    ok_prot, prot_data, _ = _github_get(f"repos/{repo_slug}/branches/{default_branch}/protection")
-    branch_protected = ok_prot and isinstance(prot_data, dict)
-    if not branch_protected:
-        findings.append({
-            "severity": "MEDIUM",
-            "rule": f"기본 브랜치({default_branch}) 보호 규칙 미적용 또는 확인 불가",
-            "evidence": str(prot_data)[:120] if not ok_prot else "미보호",
-            "recommendation": "강제 푸시 금지 및 PR 리뷰 필수 설정을 권장합니다.",
-        })
+    # 자동 보안 업데이트와 버전 업데이트 설정 파일은 서로 독립적입니다.
+    ok, updates, _ = _github_get(f"{base}/automated-security-fixes")
+    update_state = None
+    if ok and isinstance(updates, dict):
+        if updates.get("enabled") is False:
+            update_state = "disabled"
+        elif updates.get("enabled") is True and isinstance(updates.get("paused"), bool):
+            update_state = "paused" if updates["paused"] else "enabled"
+    if update_state is None:
+        unknown.append("dependabot_security_updates")
+    elif update_state != "enabled":
+        reason = "일시 중지" if update_state == "paused" else "비활성화"
+        record("MEDIUM", f"Dependabot 보안 업데이트 {reason}", reason,
+               "저장소의 보안 업데이트 설정을 확인하세요.")
 
-    # 4. 최근 GitHub Actions 워크플로우 실행 결과 확인
-    failed_runs: list[dict] = []
-    ok_runs, runs_data, _ = _github_get(f"repos/{repo_slug}/actions/runs?per_page=5")
-    if ok_runs and isinstance(runs_data, dict):
-        for run in runs_data.get("workflow_runs", []):
-            if run.get("conclusion") in ("failure", "timed_out"):
-                failed_runs.append({
-                    "name": run.get("name"),
-                    "conclusion": run.get("conclusion"),
-                    "created_at": run.get("created_at"),
-                    "html_url": run.get("html_url"),
-                })
-        if failed_runs:
-            findings.append({
-                "severity": "MEDIUM",
-                "rule": "최근 GitHub Actions 워크플로우 실패 감지",
-                "evidence": f"{len(failed_runs)}건 실패 ({failed_runs[0]['name']})",
-                "recommendation": "실패한 CI/배포 로그를 점검하고 수정하세요.",
-            })
+    protected = None
+    if isinstance(branch, str) and branch and branch not in (".", ".."):
+        ok, protection, _ = _github_get(f"{base}/branches/{quote(branch, safe='')}")
+        if ok and isinstance(protection, dict) and protection.get("name", branch) == branch:
+            if isinstance(protection.get("protected"), bool):
+                protected = protection["protected"]
+    if protected is None:
+        unknown.append("branch_protection")
+    elif not protected:
+        record("MEDIUM", "기본 브랜치 보호 미적용", branch, "기본 브랜치 보호 규칙을 검토하세요.")
 
-    result = {
-        "repository": repo_slug,
-        "visibility": "private" if is_private else "public",
-        "default_branch": default_branch,
-        "branch_protected": branch_protected,
-        "auth_mode": auth_mode,
-        "failed_workflow_runs": failed_runs,
-        "total_findings": len(findings),
-        "findings": findings,
-    }
-    return json.dumps(result, indent=2, ensure_ascii=False)
+    ok, actions, _ = _github_get(f"{base}/actions/runs?per_page=5")
+    runs = actions.get("workflow_runs") if ok and isinstance(actions, dict) else None
+    failures = None
+    if not isinstance(runs, list) or not all(isinstance(run, dict) and "conclusion" in run for run in runs):
+        unknown.append("actions")
+    else:
+        failures = [
+            {key: run.get(key) for key in ("name", "conclusion", "created_at", "html_url")}
+            for run in runs if run.get("conclusion") in ("failure", "timed_out")
+        ]
+        if failures:
+            record("MEDIUM", "최근 Actions 워크플로우 실패", f"{len(failures)}건",
+                   "실패 또는 시간 초과된 워크플로우를 확인하세요.")
+
+    return json.dumps({
+        "status": "partial" if unknown else "complete", "unknown_checks": unknown,
+        "repository": slug, "visibility": "private" if meta["private"] else "public",
+        "default_branch": branch, "branch_protected": protected,
+        "dependabot_security_updates": update_state, "repository_security_policy": policy,
+        "auth_mode": mode, "failed_workflow_runs": failures,
+        "total_findings": len(findings), "findings": findings,
+    }, ensure_ascii=False, indent=2)

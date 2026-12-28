@@ -52,6 +52,9 @@ def main() -> None:
     p_gh = sub.add_parser("audit-github", help="GitHub 계정 전체 저장소 보안 감사")
     p_gh.add_argument("--username", default="", help="GitHub 사용자명")
 
+    p_gh.add_argument("--limit", type=int, default=0, help="목록 상한, 0이면 전체 페이지")
+    p_gh.add_argument("--deep", action="store_true", help="저장소마다 세부 설정 조회")
+
     p_repo = sub.add_parser("audit-repo", help="특정 GitHub 저장소 정밀 보안 감사")
     p_repo.add_argument("owner", help="저장소 소유자")
     p_repo.add_argument("repo", help="저장소명")
@@ -82,14 +85,19 @@ def main() -> None:
     p_apply.add_argument("plan_id", help="적용할 plan_id")
     p_apply.add_argument("--approve", action="store_true", help="사용자 명시적 승인 플래그")
 
+    for command in (p_proj, p_all, p_patrol):
+        command.add_argument("--mode", choices=("quick", "incremental", "deep"), default="quick")
+        command.add_argument("--max-files", type=int, default=400 if command == p_proj else 150)
+
     args = parser.parse_args()
 
     if args.command == "scan-project":
-        _finish(scan_project_security(args.project, include_code_risks=not args.no_code_risks))
+        _finish(scan_project_security(args.project, args.max_files, not args.no_code_risks, mode=args.mode))
     elif args.command == "scan-all":
-        _finish(scan_all_workspace_projects(args.root, include_code_risks=args.include_code_risks))
+        _finish(scan_all_workspace_projects(args.root, args.max_files,
+                                            args.include_code_risks or args.mode != "quick", mode=args.mode))
     elif args.command == "audit-github":
-        _finish(audit_github_account(args.username))
+        _finish(audit_github_account(args.username, args.limit, args.deep))
     elif args.command == "audit-repo":
         _finish(audit_github_repository(args.owner, args.repo))
     elif args.command == "audit-sns":
@@ -97,7 +105,8 @@ def main() -> None:
     elif args.command == "audit-sns-all":
         _finish(audit_all_sns_targets(args.file))
     elif args.command == "full-patrol":
-        _finish(run_patrol(args.root, args.username, args.local_only, args.title))
+        _finish(run_patrol(args.root, args.username, args.local_only, args.title,
+                           mode=args.mode, max_files_per_project=args.max_files))
     elif args.command == "plan-create":
         _finish(create_remediation_plan("gitignore_fix", args.target, "환경 파일 보호", ""))
     elif args.command == "plan-approve":

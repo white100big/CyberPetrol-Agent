@@ -1,6 +1,6 @@
 [project]
 name = "cyberpetrol-agent"
-version = "2.1.0"
+version = "2.2.0"
 description = "자동화 사무실 보안실: 사이버수사대 경수(CyberPetrol) — D:\\Project 전체 · GitHub · SNS 통합 보안 감사·리포팅·보완 에이전트 (SDK · 로컬LLM · MCP · CLI 호환)"
 readme = "README.md"
 requires-python = ">=3.10"

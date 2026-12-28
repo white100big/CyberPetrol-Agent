@@ -17,6 +17,7 @@ def _local(data):
         f"부분 {data.get('partial_projects', 0)}개, 실패 {data.get('failed_projects', 0)}개",
         f"- 파일 검사 {c.get('scanned', 0)}개 / 대상 {c.get('eligible', 0)}개, "
         f"한도 초과 {c.get('remaining', 0)}개, 건너뜀 {c.get('skipped', 0)}개, 오류 {c.get('failed', 0)}건",
+        f"- 검사 방식 {data.get('settings', {}).get('mode', 'quick')} · 이전 결과 재사용 {c.get('reused', 0)}개",
         "- 비활성 규칙 " + (", ".join(data.get("disabled_rules", [])) or "없음"),
         "- 관측된 위험 " + " · ".join(f"{key} {value}" for key, value in counts.items()),
     ]
@@ -36,6 +37,11 @@ def _local(data):
 def _github(data):
     lines = [f"- 계정 `{data.get('username', '-')}` · 목록 {data.get('checked_repos', 0)}개 · "
              f"정밀 검사 {data.get('inspected_repos', 0)}개"]
+    lines.append(f"- 조회 범위 {data.get('access_scope', '-')} · 목록 잘림 {data.get('truncated', False)}")
+    for audit in data.get("repository_audits", []):
+        lines.append(f"- {audit.get('repository', '-')} · {audit.get('status', 'failed')}")
+        for item in audit.get("findings", []):
+            lines.append(f"  - {item['severity']} · {item['rule']}")
     lines.extend(f"- {w}" for w in data.get("warnings", []))
     return "\n".join(lines)
 
@@ -64,12 +70,13 @@ def _section(data, formatter):
 def run_patrol(root="", username="", local_only=False, title="정기 통합 보안 순찰", **options):
     """한 영역의 오류가 다른 영역의 보고서를 막지 않게 합니다."""
     run_id = uuid4().hex
+    mode = options.get("mode", "quick")
+    options.setdefault("include_code_risks", mode in {"deep", "incremental"})
     local = json.loads(operations.scan_all_workspace_projects(root, **options))
     github = sns = {"status": "not_requested"}
     if not local_only:
-        github = json.loads(operations.audit_github_account(username))
-        github.setdefault("status", "failed" if "error" in github else
-                          "partial" if github.get("checked_repos", 0) >= 30 else "complete")
+        github = json.loads(operations.audit_github_account(username, limit=0, deep=mode == "deep"))
+        github.setdefault("status", "failed")
         sns = json.loads(operations.audit_all_sns_targets())
     sources = {"local": local, "github": github, "sns": sns}
     states = {name: item.get("status", "failed") for name, item in sources.items()}

@@ -1,4 +1,4 @@
-"""사이버수사대 경수 2.0 표준 MCP 서버 (Antigravity · Codex · Claude Code · LM Studio 공용)."""
+"""사이버수사대 경수 표준 MCP 서버 (Antigravity · Codex · Claude Code · LM Studio 공용)."""
 
 try:
     # mcp 2.x 표준 서버 클래스
@@ -22,21 +22,21 @@ mcp = MCPServer("cyberpetrol-agent")
 
 
 @mcp.tool()
-def cyberpetrol_scan_project(project_name_or_path: str, include_code_risks: bool = True) -> str:
+def cyberpetrol_scan_project(project_name_or_path: str, include_code_risks: bool = True, mode: str = "quick") -> str:
     """단일 로컬 프로젝트의 시크릿 노출, .env 보호 누락, 위험 코드 패턴을 정밀 스캔합니다."""
-    return scan_project_security(project_name_or_path, include_code_risks=include_code_risks)
+    return scan_project_security(project_name_or_path, include_code_risks=include_code_risks, mode=mode)
 
 
 @mcp.tool()
-def cyberpetrol_scan_all_projects(workspace_root: str = "") -> str:
+def cyberpetrol_scan_all_projects(workspace_root: str = "", mode: str = "quick") -> str:
     """D:\\Project 전체 프로젝트를 순찰하여 시크릿 및 .env 보안 위험을 전수 집계합니다."""
-    return scan_all_workspace_projects(workspace_root)
+    return scan_all_workspace_projects(workspace_root, mode=mode, include_code_risks=mode != "quick")
 
 
 @mcp.tool()
-def cyberpetrol_audit_github_account(username: str = "") -> str:
+def cyberpetrol_audit_github_account(username: str = "", deep: bool = False) -> str:
     """GitHub 계정의 공개/비공개 저장소 현황과 보안 경고를 점검합니다."""
-    return audit_github_account(username)
+    return audit_github_account(username, limit=0, deep=deep)
 
 
 @mcp.tool()
