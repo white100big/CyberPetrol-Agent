@@ -30,6 +30,6 @@ INVESTIGATORS = [
     investigator("privacy_guardian", "등록된 프로필의 개인정보 노출을 점검합니다. 접근 차단 시 중단하세요.",
                  [ops.audit_all_sns_targets]),
     investigator("remediation_planner", "경보 이력을 확인하고 변경 계획과 개발실 티켓 초안을 작성합니다.",
-                 [ops.get_history, ops.create_remediation_plan, ops.verify_remediation_plan,
+                 [ops.get_history, ops.issue_ticket, ops.create_remediation_plan, ops.verify_remediation_plan,
                   ops.create_davinci_patch_ticket]),
 ]

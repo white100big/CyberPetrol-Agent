@@ -180,6 +180,14 @@ def run_patrol(root="", username="", local_only=False, title="정기 통합 보�
     if "changes" in result:
         try:
             finish_run(run_id, result["status"])
+            dashboard = json.loads(operations.export_dashboard())
+            if "error" in dashboard or dashboard.get("audit_warning"):
+                result["dashboard_warning"] = "관제판 또는 감사 기록 저장 실패"
+                if result["status"] == "complete":
+                    result["status"] = "partial"
+                    finish_run(run_id, "partial")
+            else:
+                result.update(dashboard)
         except (sqlite3.Error, OSError):
             result["history_warning"] = "이력의 최종 실행 상태 저장 실패"
             if result["status"] == "complete":

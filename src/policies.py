@@ -1,4 +1,4 @@
-"""사이버수사대 경수 2.0 최소 권한(Least Privilege) 보안 정책."""
+"""사이버수사대 경수 최소 권한(Least Privilege) 보안 정책."""
 
 from google.antigravity.hooks import policy
 
@@ -23,6 +23,8 @@ def build_policies() -> list:
         policy.allow("scan_project_security", name="allow-scan-project"),
         policy.allow("scan_all_workspace_projects", name="allow-scan-all"),
         policy.allow("scan_dependencies", name="allow-dependency-scan"),
+        policy.allow("create_ticket", name="allow-tracked-ticket"),
+        policy.allow("publish_dashboard", name="allow-dashboard"),
         policy.allow("history", name="allow-history"),
         # GitHub 보안 감사 도구 허용
         policy.allow("audit_github_account", name="allow-audit-gh-account"),

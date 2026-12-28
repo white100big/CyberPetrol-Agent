@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from src.config import Config
+from src import __version__
 
 # 개인정보 및 민감 노출 탐지 규칙 (항상 마스킹 출력)
 PII_PATTERNS: list[tuple[str, str, re.Pattern]] = [
@@ -178,7 +179,7 @@ def _request_public(url: str, method: str = "GET") -> tuple[httpx.URL, int, str]
         headers = {
             "Host": target.netloc.decode("ascii"),
             "Accept-Encoding": "identity",
-            "User-Agent": "CyberPetrolSecurityAudit/2.1",
+            "User-Agent": f"CyberPetrolSecurityAudit/{__version__}",
         }
         # 연결과 쿠키를 다른 호스트에 재사용하지 않고 원래 호스트로 인증서를 검증합니다.
         with httpx.Client(timeout=remaining, trust_env=False, follow_redirects=False) as client:

@@ -54,7 +54,9 @@ def sanitize(value):
         safe = {}
         for key, entry in value.items():
             length = _HEX_LENGTHS.get(key)
-            if length and isinstance(entry, str) and len(entry) == length and re.fullmatch(r"[a-f0-9]+", entry):
+            if key == "ticket_id" and isinstance(entry, str) and re.fullmatch(r"CP-[0-9a-f]{16}", entry):
+                safe[key] = entry
+            elif length and isinstance(entry, str) and len(entry) == length and re.fullmatch(r"[a-f0-9]+", entry):
                 safe[key] = entry
             else:
                 safe[mask_text_secrets(key)] = sanitize(entry)

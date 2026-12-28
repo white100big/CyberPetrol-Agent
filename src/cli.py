@@ -8,6 +8,9 @@ from src.operations import audit_github_account, audit_github_repository
 from src.operations import scan_all_workspace_projects, scan_project_security
 from src.operations import (
     get_history,
+    export_dashboard,
+    issue_ticket,
+    mark_ready,
     scan_dependencies,
     approve_remediation_plan,
     apply_approved_gitignore_fix,
@@ -22,6 +25,8 @@ from src.patrol import run_patrol
 def _finish(value):
     data = json.loads(value) if isinstance(value, str) else value
     print(json.dumps(data, ensure_ascii=False, indent=2))
+    if data.get("status") == "not_configured":
+        raise SystemExit(2)
     if data.get("error") or data.get("status") == "failed":
         raise SystemExit(1)
     if any(data.get(key) is False for key in ("created", "applied", "valid")) or (
@@ -34,6 +39,17 @@ def _finish(value):
         raise SystemExit(2)
 
 
+def _ticket_result(raw):
+    data = json.loads(raw)
+    if "error" not in data:
+        exported = json.loads(export_dashboard())
+        if "error" in exported:
+            data.update(status="partial", dashboard_warning="관제판 갱신 실패")
+        else:
+            data.update(exported)
+    return data
+
+
 def main() -> None:
     """사이버수사대 경수 보안 도구를 서브커맨드로 즉시 실행합니다."""
     parser = argparse.ArgumentParser(
@@ -43,6 +59,16 @@ def main() -> None:
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("dashboard", help="오프라인 HTML 관제판과 관제실 요약 JSON 갱신")
+    p_ticket = sub.add_parser("ticket-create", help="미해결 경보에 대한 개발실 티켓 발행")
+    p_ticket.add_argument("issue_id")
+    p_ready = sub.add_parser("ticket-ready", help="수정한 티켓을 재검증 대기로 변경")
+    p_ready.add_argument("ticket_id")
+    p_watch = sub.add_parser("watch", help="작업 공간을 감시하고 변경 시 로컬 순찰")
+    p_watch.add_argument("--root", default="")
+    p_watch.add_argument("--interval", type=float, default=5, help="변경 확인 간격(초)")
+    p_watch.add_argument("--cycles", type=int, default=0, help="확인 횟수, 0이면 계속 실행")
+    p_watch.add_argument("--deep-every", type=float, default=86400, help="정밀 재검사 간격(초), 0이면 끔")
     p_deps = sub.add_parser("audit-deps", help="로컬 의존성 목록을 보안 공지와 대조")
     p_deps.add_argument("project")
     p_deps.add_argument("--advisories", default="", help="로컬 OSV 공지 JSON 파일")
@@ -88,6 +114,7 @@ def main() -> None:
     p_approve = sub.add_parser("plan-approve", help="검토한 변경의 식별값을 확인하고 한 번만 승인")
     p_approve.add_argument("plan_id")
     p_approve.add_argument("digest")
+    p_approve.add_argument("--office-handoff", action="store_true", help="별도 승인 기록 후 관제실 적용 대기")
 
     p_verify = sub.add_parser("plan-verify", help="승인 계획서(plan_id) 유효성 검증")
     p_verify.add_argument("plan_id", help="검증할 plan_id")
@@ -102,7 +129,25 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.command == "audit-deps":
+    if args.command == "watch":
+        from src.watcher import watch
+        last = None
+        try:
+            for last in watch(args.root, args.interval, args.cycles, args.deep_every):
+                print(json.dumps(last, ensure_ascii=False), flush=True)
+        except KeyboardInterrupt:
+            return
+        except ValueError as exc:
+            parser.error(str(exc))
+        if last and last["status"] != "complete":
+            raise SystemExit(1 if last["status"] == "failed" else 2)
+    elif args.command == "ticket-create":
+        _finish(_ticket_result(issue_ticket(args.issue_id)))
+    elif args.command == "ticket-ready":
+        _finish(_ticket_result(mark_ready(args.ticket_id)))
+    elif args.command == "dashboard":
+        _finish(export_dashboard())
+    elif args.command == "audit-deps":
         _finish(scan_dependencies(args.project, args.advisories))
     elif args.command == "history":
         _finish(get_history(args.state, args.limit))
@@ -126,7 +171,7 @@ def main() -> None:
     elif args.command == "plan-create":
         _finish(create_remediation_plan("gitignore_fix", args.target, "환경 파일 보호", ""))
     elif args.command == "plan-approve":
-        _finish(approve_remediation_plan(args.plan_id, args.digest))
+        _finish(approve_remediation_plan(args.plan_id, args.digest, args.office_handoff))
     elif args.command == "plan-verify":
         _finish(verify_remediation_plan(args.plan_id))
     elif args.command == "plan-apply-gitignore":

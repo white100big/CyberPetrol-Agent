@@ -4,7 +4,7 @@
 
 ## 시작하기
 
-Python 3.10 이상과 uv를 준비합니다. 기존 가상환경이 있다면 그대로 사용합니다. `.env.example`을 참고해 작업 공간과 필요한 계정만 설정합니다. SNS는 `sns_targets.example.json`의 형식을 참고해 본인이 관리하는 대상만 `sns_targets.json`에 등록합니다.
+Python 3.10 이상과 uv를 준비합니다. 기존 가상환경이 있다면 그대로 사용합니다. `.env.example`을 참고해 작업 공간과 필요한 계정만 설정합니다. 기본 작업 공간은 `D:\Project`입니다. SNS는 `sns_targets.example.json`의 형식을 참고해 본인이 관리하는 대상만 `sns_targets.json`에 등록합니다.
 
 ```powershell
 uv sync --extra dev
@@ -14,7 +14,25 @@ uv run python -m src.cli full-patrol
 uv run python -m pytest -q
 ```
 
-통합 순찰은 기본적으로 프로젝트당 150개까지 점검합니다. 단일 검사는 400개까지입니다. 기본 통합 모드에서 코드 패턴 검사는 꺼져 있습니다. 빠른 검사에서 256 KiB 초과 파일, 읽기 실패, 한도 초과는 보고서에서 확인하세요. 결과는 `reports/`의 Markdown과 JSON으로 남습니다. 종료 코드 0은 요청한 검사의 완료, 1은 실패, 2는 부분 완료 또는 추가 확인 필요를 의미합니다. 발견 건수와 검사 완료 여부는 별개입니다.
+통합 순찰은 기본적으로 프로젝트당 150개까지 점검합니다. 단일 검사는 400개까지입니다. 기본 통합 모드에서 코드 패턴 검사는 꺼져 있습니다. `.venv*`, `.security-test-*`, `.security-verify-*` 같은 임시 폴더와 의존성·빌드 출력 폴더 등은 검사 정책에 따라 제외됩니다. 빠른 검사에서 256 KiB 초과 파일, 읽기 실패, 한도 초과는 보고서에서 확인하세요. 결과는 `reports/`의 Markdown과 JSON으로 남습니다. 종료 코드 0은 요청한 검사의 완료, 1은 실패, 2는 부분 완료 또는 추가 확인 필요를 의미합니다. 발견 건수와 검사 완료 여부는 별개입니다.
+
+## v3.0 관제와 재검증
+
+아래 명령은 용도에 따라 개별 실행합니다. `ISSUE_ID`와 `TICKET_ID`에는 각각 이력과 티켓 발행 결과의 식별자를 입력하세요.
+
+```powershell
+uv run python -m src.cli watch --root D:\Project --interval 5 --deep-every 86400
+uv run python -m src.cli dashboard
+uv run python -m src.cli history --state open
+uv run python -m src.cli ticket-create ISSUE_ID
+uv run python -m src.cli ticket-ready TICKET_ID
+uv run python -m src.cli full-patrol --mode deep --local-only
+```
+
+- `watch`는 실행 중에만 감시합니다. 처음에는 증분 검사를 실행하고, 이후 파일의 크기와 시간 등 메타데이터가 달라지면 다시 검사합니다. 같은 메타데이터로 바뀐 내용은 정기 정밀 검사로 보완합니다. Ctrl+C로 종료합니다. 한 번 확인할 때는 `--cycles 1`을 붙이세요.
+- `full-patrol` 또는 감시 실행 뒤 `reports/patrol_dashboard.html`을 열거나 새로고침하세요. 최근 순찰 10회와 미해결 경보 최대 1,000개를 표시합니다. `reports/office_status.json`은 파일 연동용 최신 집계입니다. 서버와 외부 알림은 자동으로 시작하지 않습니다.
+- 로컬 및 GitHub 경보의 ID로 개발실 티켓을 발행합니다. 관제실이 읽는 `reports/patch_ticket_CP-*.md`는 자동으로 갱신되는 파일입니다. 담당자는 코드 수정 뒤 티켓 ID를 사용해 재검증을 요청합니다. 다음 **해당 대상의 정밀 검사**에서 미해결이면 조치 대기로 돌아갑니다. GitHub 재검증은 계정을 지정하고 `--local-only` 없이 실행해야 합니다.
+- 대시보드와 티켓에는 프로젝트명과 파일 위치가 포함됩니다. 보고서 폴더와 데이터베이스의 열람 권한을 관리하세요.
 
 ## 변경 승인
 
@@ -26,6 +44,8 @@ uv run python -m src.cli plan-verify PLAN_ID
 uv run python -m src.cli plan-approve PLAN_ID DIGEST
 uv run python -m src.cli plan-apply-gitignore PLAN_ID --approve
 ```
+
+관제실에서 최종 적용하려면 일반 승인 대신 `plan-approve PLAN_ID DIGEST --office-handoff`를 사용합니다. 별도 승인 기록을 만든 뒤 관제실에서 해당 대기 계획을 확인해 적용합니다. 2.1~2.5가 만든 12자리 접미사 계획은 CLI에서 계속 검증할 수 있습니다. 신규 계획은 기존 관제실 형식에 맞춰 6자리 접미사를 사용합니다.
 
 승인 권한은 로컬 CLI와 계획 저장소 접근 권한에 따릅니다. 같은 운영체제 계정을 공유하는 프로세스 간의 별도 사용자 인증 기능은 없습니다. 에이전트에 임의 셸과 계획 저장소 쓰기 권한을 함께 부여하지 마세요. 예시 설정은 자동 사용하지 않으며 외부 링크 요청은 기본으로 꺼져 있습니다. 탐지 규칙은 후보를 찾습니다. 공유 전에 출력물과 마스킹 범위를 확인하세요.
 

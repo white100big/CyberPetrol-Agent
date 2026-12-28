@@ -21,6 +21,8 @@ from src.operations import scan_all_workspace_projects, scan_project_security
 from src.operations import (
     scan_dependencies,
     get_history,
+    issue_ticket,
+    export_dashboard,
     create_davinci_patch_ticket,
     create_remediation_plan,
     verify_remediation_plan,
@@ -53,6 +55,8 @@ def get_agent_config(
             scan_project_security,
             scan_dependencies,
             get_history,
+            issue_ticket,
+            export_dashboard,
             scan_all_workspace_projects,
             audit_github_account,
             audit_github_repository,
@@ -93,7 +97,7 @@ async def run_once(prompt: str, provider: str | None, model: str | None) -> None
 
 
 async def run_interactive(provider: str | None, model: str | None) -> None:
-    """대화형 CLI 루프로 사이버수사대 경수 2.0을 실행합니다."""
+    """대화형 CLI 루프로 사이버수사대 경수를 실행합니다."""
     config = get_agent_config(is_web=False, provider=provider, model=model)
     active_provider = provider or Config.AGENT_PROVIDER
     print(
@@ -105,7 +109,7 @@ async def run_interactive(provider: str | None, model: str | None) -> None:
 
 def main() -> None:
     """CLI 인자를 파싱하여 대화형 또는 단발성 모드로 실행합니다."""
-    parser = argparse.ArgumentParser(description="사이버수사대 경수(CyberPetrol) 2.0 통합 보안 에이전트")
+    parser = argparse.ArgumentParser(description=f"사이버수사대 경수(CyberPetrol) {__version__} 통합 보안 에이전트")
     parser.add_argument(
         "--provider",
         choices=["gemini", "ollama", "lmstudio", "litert"],

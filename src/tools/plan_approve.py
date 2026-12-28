@@ -22,7 +22,7 @@ _RULES = (
     "credentials.json", "serviceAccountKey.json",
 )
 DEFAULT_SECURITY_GITIGNORE_BLOCK = "\n".join((_MARKER, *_RULES, ""))
-_PLAN_ID = re.compile(r"plan_\d{8}_\d{6}_[a-f0-9]{12}")
+_PLAN_ID = re.compile(r"plan_\d{8}_\d{6}_(?:[a-f0-9]{6}|[a-f0-9]{12})")
 _PLAN_FIELDS = (
     "plan_id", "action_type", "target_path", "description", "created_at", "expires_at",
     "target_sha256", "result_sha256", "added_rules", "changes_preview",
@@ -167,7 +167,7 @@ def create_remediation_plan(
         # 이전 호출자의 미리보기 인자는 호환을 위해 받되 저장하거나 신뢰하지 않습니다.
         changes, _, _ = _change(target)
         now = datetime.now()
-        plan_id = f"plan_{now:%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:12]}"
+        plan_id = f"plan_{now:%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
         plan = {
             "plan_id": plan_id,
             "action_type": action_type,
@@ -180,7 +180,12 @@ def create_remediation_plan(
         }
         plan["digest"] = _digest(plan)
         path = _plan_file(plan_id)
-        _store_json(path, plan)
+        # 관제실이 받는 여섯 자리 식별자가 겹쳐도 기존 파일을 교체하지 않습니다.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _locked():
+            if path.exists():
+                raise _PlanError("계획 번호가 겹쳤습니다. 계획을 다시 작성하세요.")
+            _store_json(path, plan)
         return _result(created=True, plan_file=str(path), plan=plan,
                        message="대상과 실제 변경 내용을 확인한 뒤 CLI에서 계획 해시를 지정해 승인하세요.")
     except _ERRORS as exc:
@@ -203,7 +208,7 @@ def _validate(plan_id: str) -> tuple[dict, Path, bytes | None, bytes]:
     changes, old, new = _change(target)
     if str(target) != plan["target_path"] or any(plan[k] != v for k, v in changes.items()):
         raise _PlanError("대상 파일 또는 변경 내용이 달라졌습니다. 새 계획을 작성하세요.")
-    if plan["status"] != "pending_approval":
+    if plan["status"] != "pending_approval" or plan.get("office_handoff"):
         record = _read_json(_storage(f"{plan_id}.json", "approvals"))
         if (record.get("plan_id") != plan_id or record.get("digest") != plan["digest"]
                 or record.get("status") != "approved"
@@ -216,12 +221,12 @@ def verify_remediation_plan(plan_id: str) -> str:
     """검토 가능 여부와 CLI 승인이 확인된 상태를 구분합니다."""
     try:
         plan, _, _, _ = _validate(plan_id)
-        return _result(valid=True, approved=plan["status"] != "pending_approval", plan=plan)
+        return _result(valid=True, approved=plan["status"] != "pending_approval" or bool(plan.get("office_handoff")), plan=plan)
     except _ERRORS as exc:
         return _failure("valid", exc)
 
 
-def approve_remediation_plan(plan_id: str, expected_digest: str) -> str:
+def approve_remediation_plan(plan_id: str, expected_digest: str, office_handoff: bool = False) -> str:
     """CLI에서 사용자가 확인한 해시에 한해 별도의 일회성 승인 기록을 남깁니다."""
     try:
         with _locked():
@@ -233,9 +238,11 @@ def approve_remediation_plan(plan_id: str, expected_digest: str) -> str:
                 raise _PlanError("기존 승인 기록이 있습니다. 새 계획을 작성하세요.")
             now = datetime.now().isoformat()
             _store_json(receipt, dict(plan_id=plan_id, digest=expected_digest, approved_at=now, status="approved"))
-            plan.update(status="approved", approved_at=now)
+            # 관제실은 대기 중인 계획만 인계받고 실행 직전에 applying으로 전환합니다.
+            plan.update(status="pending_approval" if office_handoff else "approved", approved_at=now,
+                        office_handoff=office_handoff)
             _store_json(_plan_file(plan_id), plan)
-            return _result(approved=True, plan_id=plan_id, digest=expected_digest)
+            return _result(approved=True, plan_id=plan_id, digest=expected_digest, office_handoff=office_handoff)
     except _ERRORS as exc:
         return _failure("approved", exc)
 

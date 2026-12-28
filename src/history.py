@@ -30,6 +30,11 @@ def database():
                 reopened INTEGER DEFAULT 0, occurrences INTEGER DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS scope_state ON issues(scope, state);
+            CREATE TABLE IF NOT EXISTS tickets(
+                ticket_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL,
+                status TEXT NOT NULL, created_at TEXT, updated_at TEXT, last_run TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS active_ticket ON tickets(issue_id) WHERE status!='verified';
             CREATE TABLE IF NOT EXISTS events(
                 run_id TEXT, issue_id TEXT, event TEXT, at TEXT,
                 PRIMARY KEY(run_id, issue_id)
@@ -133,6 +138,9 @@ def record_run(result, sources, mode):
                 """, (issue_id, source, scope, project, group["file"], group["category"], group["rule"],
                       group["severity"], json.dumps(group["lines"]), now, now))
                 db.execute("INSERT INTO events VALUES(?,?,?,?)", (run_id, issue_id, event, now))
+                if full:
+                    db.execute("""UPDATE tickets SET status='pending',updated_at=?,last_run=?
+                                  WHERE issue_id=? AND status='ready'""", (now, run_id, issue_id))
             if full:
                 # 디스크에서 사라진 파일도 Git 인덱스에 남아 있을 수 있습니다.
                 # 해당 경로에서 Git이 추적 해제를 확인한 경우에만 이 경보를 닫습니다.
@@ -149,6 +157,8 @@ def record_run(result, sources, mode):
                     db.execute("UPDATE issues SET state='resolved', resolved_at=? WHERE issue_id=?",
                                (now, issue_id))
                     db.execute("INSERT INTO events VALUES(?,?,?,?)", (run_id, issue_id, "resolved", now))
+                    db.execute("""UPDATE tickets SET status='verified',updated_at=?,last_run=?
+                                  WHERE issue_id=? AND status!='verified'""", (now, run_id, issue_id))
                     changes["resolved"] += 1
         db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?)", (
             run_id, now, result["status"], mode, json.dumps(result["sources"]),
@@ -175,10 +185,11 @@ def history(state: str = "open", limit: int = 100) -> str:
                                    WHEN 'MEDIUM' THEN 3 ELSE 4 END, last_seen DESC LIMIT ?
         """, (state, state, limit))]
         events = [dict(r) for r in db.execute("SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (limit,))]
+        tickets = [dict(r) for r in db.execute("SELECT * FROM tickets ORDER BY created_at DESC LIMIT ?", (limit,))]
         totals = dict(db.execute("SELECT state, count(*) FROM issues GROUP BY state"))
     for run in runs:
         for key in ("coverage", "changes", "sources"):
             run[key] = json.loads(run[key])
     for issue in issues:
         issue["lines"] = json.loads(issue["lines"])
-    return json.dumps(sanitize(dict(runs=runs, issues=issues, events=events, totals=totals)), ensure_ascii=False)
+    return json.dumps(sanitize(dict(runs=runs, issues=issues, events=events, totals=totals, tickets=tickets)), ensure_ascii=False)

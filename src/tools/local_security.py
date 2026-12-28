@@ -336,7 +336,7 @@ def _inventory(target: Path, coverage: dict):
     for root, dirs, files in os.walk(target, onerror=walk_error, followlinks=False):
         allowed = []
         for name in sorted(dirs, key=str.casefold):
-            if (name in SKIP_DIRS or name.startswith(".venv")
+            if (name in SKIP_DIRS or name.startswith((".venv", ".security-test-", ".security-verify-"))
                     or Path(root) / name == Path(Config.APP_DATA_DIR).absolute()):
                 _record(coverage, "excluded", "excluded_directory")
                 continue

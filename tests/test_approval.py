@@ -186,3 +186,18 @@ def test_replace_failure_does_not_truncate_or_replay(target, monkeypatch):
     assert list(target.parent.iterdir()) == [target]
     assert target.read_bytes() == b"before"
     assert not json.loads(engine.verify_remediation_plan(plan["plan_id"]))["valid"]
+
+def test_office_requires_digest_and_independent_receipt(target):
+    import re
+    plan = _create(target)
+    key = plan["plan_id"]
+    assert re.fullmatch(r"plan_\d{8}_\d{6}_[a-f0-9]{6}", key)
+    record = json.loads(engine.approve_remediation_plan(key, plan["digest"], office_handoff=True))
+    assert record["approved"] and not _apply(plan)["applied"]
+    file = Path(Config.PLANS_DIR) / f"{key}.json"
+    staged = json.loads(file.read_text(encoding="utf-8"))
+    assert staged["status"] == "pending_approval"
+    staged["status"] = "applying"
+    file.write_text(json.dumps(staged), encoding="utf-8")
+    assert _apply(plan)["applied"]
+    assert not _apply(plan)["applied"]

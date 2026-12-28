@@ -42,7 +42,7 @@ def test_local_only_and_audit(monkeypatch):
     result = run_patrol(local_only=True)
     assert result["status"] == "complete"
     events = [json.loads(row) for row in Path(Config.AUDIT_LOG_FILE).read_text(encoding="utf-8").splitlines()]
-    assert events[-1]["run_id"] == result["run_id"]
+    assert any(e["tool"] == "full-patrol" and e["run_id"] == result["run_id"] for e in events)
     assert "result_preview" not in events[-1]
 
 

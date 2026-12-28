@@ -1,9 +1,12 @@
 """CLI, MCP, SDK에 노출하는 공통 감사 경계입니다."""
 
 from src.hooks.audit_log import audited
-from src import history
+from src import history, desk
 from src.tools import dependencies, github_security, local_security, plan_approve, reporting, sns_security
 
+issue_ticket = audited(desk.create_ticket)
+mark_ready = audited(desk.ticket_ready)
+export_dashboard = audited(desk.publish_dashboard)
 scan_dependencies = audited(dependencies.scan_dependencies)
 get_history = audited(history.history)
 scan_project_security = audited(local_security.scan_project_security)
