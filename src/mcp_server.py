@@ -11,6 +11,7 @@ from src.operations import audit_github_account, audit_github_repository
 from src.operations import scan_all_workspace_projects, scan_project_security
 from src.operations import (
     get_history,
+    scan_dependencies,
     create_davinci_patch_ticket,
     create_remediation_plan,
     verify_remediation_plan,
@@ -20,6 +21,12 @@ from src.operations import audit_all_sns_targets, audit_sns_profile, load_sns_ta
 
 # MCP 서버 인스턴스 생성
 mcp = MCPServer("cyberpetrol-agent")
+
+
+@mcp.tool()
+def cyberpetrol_audit_dependencies(project: str, advisory_file: str = "") -> str:
+    """로컬 의존성 목록과 보안 공지 JSON을 대조합니다."""
+    return scan_dependencies(project, advisory_file)
 
 
 @mcp.tool()

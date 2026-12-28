@@ -22,6 +22,8 @@ def build_policies() -> list:
         # 로컬 프로젝트 보안 스캔 도구 허용
         policy.allow("scan_project_security", name="allow-scan-project"),
         policy.allow("scan_all_workspace_projects", name="allow-scan-all"),
+        policy.allow("scan_dependencies", name="allow-dependency-scan"),
+        policy.allow("history", name="allow-history"),
         # GitHub 보안 감사 도구 허용
         policy.allow("audit_github_account", name="allow-audit-gh-account"),
         policy.allow("audit_github_repository", name="allow-audit-gh-repo"),

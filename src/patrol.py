@@ -6,8 +6,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from src import __version__, operations
-from src.hooks.audit_log import sanitize, record_event
-from src.history import record_run
+from src.config import Config
+from src.hooks.audit_log import location_id, sanitize, record_event
+from src.history import finish_run, record_run, unique_sns_results
 
 
 def _local(data):
@@ -49,9 +50,10 @@ def _github(data):
 
 
 def _sns(data):
-    lines = [f"- 등록 대상 {data.get('total_targets', 0)}개"]
-    for item in data.get("results", []):
-        count = f"{item['total_findings']}건" if item.get("status") == "audited" else "미산정"
+    results = unique_sns_results(data.get("results", []))
+    lines = [f"- 등록 대상 {data.get('total_targets', 0)}개 · 중복 제외 {len(results)}개"]
+    for item in results:
+        count = f"{len(item.get('findings', []))}건" if item.get("status") == "audited" else "미산정"
         lines.append(f"- {item.get('target_name', '-')} · {item.get('status')} · {count}")
         lines.extend(f"  - {issue['severity']} · {issue['rule']}" for issue in item.get("findings", []))
     return "\n".join(lines)
@@ -69,7 +71,54 @@ def _section(data, formatter):
     return summary
 
 
-def run_patrol(root="", username="", local_only=False, title="정기 통합 보안 순찰", **options):
+def _dependencies(local, feed, root=""):
+    """목록이 있는 프로젝트만 공통 공지와 대조합니다."""
+    configured = Path(feed) if feed else Path(Config.APP_DATA_DIR) / "advisories.json"
+    if not configured.is_absolute() or not configured.is_file():
+        return {"status": "not_configured", "projects": [], "error": "공통 보안 공지의 절대 경로를 확인하세요."}
+    results = []
+    paths = None
+    for p in local.get("projects", []):
+        if p["status"] == "failed":
+            continue
+        folder = Path(p["path"])
+        info = {"project": p["project"], "path": p["path"]}
+        if "target_id" in p:
+            # 표시용으로 가린 경로를 실제 파일 조회에 사용하지 않습니다.
+            if paths is None:
+                try:
+                    workspace = Path(root or Config.WORKSPACE_ROOT).absolute()
+                    paths = {location_id(str(entry)): entry for entry in workspace.iterdir()}
+                except OSError:
+                    paths = {}
+            info["target_id"] = p["target_id"]
+            folder = paths.get(p["target_id"])
+            if not folder:
+                results.append(dict(info, status="failed", error="프로젝트 위치를 다시 확인할 수 없습니다."))
+                continue
+        if not any((folder / f).is_file() for f in ("uv.lock", "pyproject.toml", "package-lock.json", "requirements.txt")):
+            continue
+        check = json.loads(operations.scan_dependencies(str(folder), str(configured)))
+        results.append(dict(check, **info))
+    complete = bool(results) and all(p["status"] == "complete" for p in results)
+    return {"status": "complete" if complete else "partial", "projects": results}
+
+
+def _dependency_summary(data):
+    lines = ["### 의존성 점검", data["status"]]
+    if data.get("error"):
+        lines.append(data["error"])
+    if not data.get("projects"):
+        lines.append("점검한 의존성 목록이 없습니다.")
+    for p in data.get("projects", []):
+        lines.append(f"- {p['project']} · {p['status']} · 패키지 {p.get('checked_packages', 0)} / "
+                     f"{p.get('total_packages', 0)}개 대조")
+        lines.extend(f"  - {item['severity']} · {item['rule']} · {item['evidence']}" for item in p.get("findings", []))
+    return "\n".join(lines)
+
+
+def run_patrol(root="", username="", local_only=False, title="정기 통합 보안 순찰",
+               dependencies=False, advisories="", **options):
     """한 영역의 오류가 다른 영역의 보고서를 막지 않게 합니다."""
     run_id = uuid4().hex
     mode = options.get("mode", "quick")
@@ -81,6 +130,10 @@ def run_patrol(root="", username="", local_only=False, title="정기 통합 보�
         github.setdefault("status", "failed")
         sns = json.loads(operations.audit_all_sns_targets())
     sources = {"local": local, "github": github, "sns": sns}
+    deps_text = ""
+    if dependencies or advisories:
+        sources["dependencies"] = _dependencies(local, advisories, root)
+        deps_text = "\n\n" + _dependency_summary(sources["dependencies"])
     states = {name: item.get("status", "failed") for name, item in sources.items()}
     active = [s for s in states.values() if s != "not_requested"]
     status = "complete" if all(s == "complete" for s in active) else "partial"
@@ -92,7 +145,8 @@ def run_patrol(root="", username="", local_only=False, title="정기 통합 보�
     result["local_coverage"] = local.get("coverage", {})
     result["mode"] = mode
     try:
-        changes = record_run(result, sources, mode)
+        # 산출물을 쓰는 중 프로세스가 종료돼도 실행이 완료된 것으로 기록하지 않습니다.
+        changes = record_run(dict(result, status="report_pending"), sources, mode)
         result["changes"] = changes
         change_line = (f"이번 순찰의 경보 묶음 · 신규 {changes['new']} · 지속 {changes['ongoing']} · "
                        f"재발 {changes['reopened']} · 재검증 종결 {changes['resolved']}")
@@ -101,21 +155,33 @@ def run_patrol(root="", username="", local_only=False, title="정기 통합 보�
         result["history_warning"] = change_line
         if status == "complete":
             result["status"] = status = "partial"
-    report = json.loads(operations.generate_unified_security_report(
-        local_summary=change_line + "\n\n" + _section(local, _local), github_summary=_section(github, _github),
-        sns_summary=_section(sns, _sns), report_title=f"[{status}] {title}",
-    ))
+    try:
+        report = json.loads(operations.generate_unified_security_report(
+            local_summary=change_line + "\n\n" + _section(local, _local) + deps_text, github_summary=_section(github, _github),
+            sns_summary=_section(sns, _sns), report_title=f"[{status}] {title}",
+        ))
+    except (OSError, ValueError):
+        report = {"report_created": False, "error": "보고서 저장 실패"}
     result.update(report)
     if report.get("report_created"):
         try:
-            path = Path(report["report_path"]).with_suffix(".json")
+            path = Path(Config.REPORTS_DIR) / Path(report["report_path"]).with_suffix(".json").name
             path.write_text(json.dumps(sanitize({**result, "details": sources}), ensure_ascii=False,
                                        indent=2), encoding="utf-8")
-            result["details_path"] = str(path)
+            result["details_path"] = sanitize(str(path))
         except OSError:
             result.update(status="failed", error="상세 결과 저장 실패")
     else:
         result["status"] = "failed"
     if not record_event("full-patrol", result["status"], run_id):
         result["audit_warning"] = "감사 로그 기록 실패"
+    if result.get("audit_warning") and result["status"] == "complete":
+        result["status"] = "partial"
+    if "changes" in result:
+        try:
+            finish_run(run_id, result["status"])
+        except (sqlite3.Error, OSError):
+            result["history_warning"] = "이력의 최종 실행 상태 저장 실패"
+            if result["status"] == "complete":
+                result["status"] = "partial"
     return result

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from functools import wraps
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,11 @@ from uuid import uuid4
 from google.antigravity import hooks, types
 
 from src.config import Config
+
+_HEX_LENGTHS = {
+    "digest": 64, "target_sha256": 64, "result_sha256": 64, "target_id": 64, "file_id": 64,
+    "issue_id": 24, "scope": 24, "run_id": 32,
+}
 
 _MASK_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
@@ -37,15 +43,28 @@ def mask_text_secrets(text: str) -> str:
     return masked
 
 
+def location_id(value: str) -> str:
+    """원문을 저장하지 않고 마스킹 후에도 같은 위치를 구분합니다."""
+    return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 def sanitize(value):
     """문자열을 가리고 JSON 구조와 집계 값은 유지합니다."""
     if isinstance(value, dict):
         safe = {}
         for key, entry in value.items():
-            if key in {"digest", "target_sha256", "result_sha256"} and isinstance(entry, str) and re.fullmatch(r"[a-f0-9]{64}", entry):
+            length = _HEX_LENGTHS.get(key)
+            if length and isinstance(entry, str) and len(entry) == length and re.fullmatch(r"[a-f0-9]+", entry):
                 safe[key] = entry
             else:
                 safe[mask_text_secrets(key)] = sanitize(entry)
+        # 표시 문자열이 달라지는 위치에만 식별자를 추가해 기존 이력과 연결합니다.
+        for field, marker in (("path", "project"), ("url", "status"),
+                              ("repository", "status"), ("file", "category"), ("file", "status")):
+            raw = value.get(field)
+            if marker in value and isinstance(raw, str) and raw != safe.get(field):
+                safe["file_id" if field == "file" else "target_id"] = location_id(raw)
+                break
         return safe
     if isinstance(value, list):
         return [sanitize(v) for v in value]

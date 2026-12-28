@@ -8,6 +8,7 @@ from src.operations import audit_github_account, audit_github_repository
 from src.operations import scan_all_workspace_projects, scan_project_security
 from src.operations import (
     get_history,
+    scan_dependencies,
     approve_remediation_plan,
     apply_approved_gitignore_fix,
     create_remediation_plan,
@@ -42,6 +43,9 @@ def main() -> None:
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_deps = sub.add_parser("audit-deps", help="로컬 의존성 목록을 보안 공지와 대조")
+    p_deps.add_argument("project")
+    p_deps.add_argument("--advisories", default="", help="로컬 OSV 공지 JSON 파일")
     p_history = sub.add_parser("history", help="경보 상태와 최근 순찰 이력 조회")
     p_history.add_argument("--state", choices=("all", "open", "resolved"), default="open")
     p_history.add_argument("--limit", type=int, default=100)
@@ -75,6 +79,8 @@ def main() -> None:
     p_patrol.add_argument("--username", default="", help="GitHub 사용자명")
     p_patrol.add_argument("--title", default="사이버수사대 경수 정기 통합 보안 순찰 리포트", help="리포트 제목")
 
+    p_patrol.add_argument("--dependencies", action="store_true", help="프로젝트별 의존성 공지 대조")
+    p_patrol.add_argument("--advisories", default="", help="공통 로컬 OSV 공지 JSON 절대 경로")
     p_patrol.add_argument("--root", default="")
     p_patrol.add_argument("--local-only", action="store_true", help="외부 요청 없이 로컬만 검사")
     p_create = sub.add_parser("plan-create", help=".gitignore 보완 계획 생성")
@@ -96,7 +102,9 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.command == "history":
+    if args.command == "audit-deps":
+        _finish(scan_dependencies(args.project, args.advisories))
+    elif args.command == "history":
         _finish(get_history(args.state, args.limit))
     elif args.command == "scan-project":
         _finish(scan_project_security(args.project, args.max_files, not args.no_code_risks, mode=args.mode))
@@ -113,7 +121,8 @@ def main() -> None:
         _finish(audit_all_sns_targets(args.file))
     elif args.command == "full-patrol":
         _finish(run_patrol(args.root, args.username, args.local_only, args.title,
-                           mode=args.mode, max_files_per_project=args.max_files))
+                           mode=args.mode, max_files_per_project=args.max_files,
+                           dependencies=args.dependencies, advisories=args.advisories))
     elif args.command == "plan-create":
         _finish(create_remediation_plan("gitignore_fix", args.target, "환경 파일 보호", ""))
     elif args.command == "plan-approve":

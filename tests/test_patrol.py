@@ -91,3 +91,35 @@ def test_incremental_patrol_resumes():
     opts = dict(mode="incremental", max_files_per_project=1, local_only=True)
     assert run_patrol(**opts)["status"] == "partial"
     assert run_patrol(**opts)["status"] == "complete"
+
+def test_dependency_option_writes_local_history():
+    project = sample()
+    (project / "requirements.txt").write_text("demo==1.0.0", encoding="utf-8")
+    data = Path(Config.APP_DATA_DIR)
+    data.mkdir(exist_ok=True)
+    (data / "advisories.json").write_text(json.dumps([{
+        "id": "LOCAL-EXAMPLE", "affected": [{
+            "package": {"name": "demo", "ecosystem": "PyPI"}, "versions": ["1.0.0"],
+        }],
+    }]), encoding="utf-8")
+    result = run_patrol(local_only=True, dependencies=True)
+    assert result["sources"]["dependencies"] == "complete"
+    assert "LOCAL-EXAMPLE" in Path(result["report_path"]).read_text(encoding="utf-8")
+    assert json.loads(operations.get_history())["issues"][0]["source"] == "dependencies"
+
+
+def test_absent_feed_does_not_claim_success():
+    sample()
+    result = run_patrol(local_only=True, dependencies=True)
+    assert result["status"] == "partial"
+    assert result["sources"]["dependencies"] == "not_configured"
+
+
+def test_six_specialists_without_approval_tools():
+    from src.main import get_agent_config
+    agents = get_agent_config(is_web=True, provider="gemini").subagents
+    assert len({agent.name for agent in agents}) == 6
+    for agent in agents:
+        assert agent.tools
+        assert operations.approve_remediation_plan not in agent.tools
+        assert operations.apply_approved_gitignore_fix not in agent.tools

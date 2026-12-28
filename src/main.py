@@ -1,4 +1,4 @@
-"""사이버수사대 경수(CyberPetrol) 2.0 — Google Antigravity SDK 메인 진입점."""
+"""사이버수사대 경수(CyberPetrol) — Google Antigravity SDK 메인 진입점."""
 
 import argparse
 import asyncio
@@ -14,15 +14,13 @@ from src.hooks.credential_guard import CredentialGuardHook
 from src.hooks.guards import RateLimitHook, security_error_handler
 from src.policies import build_policies
 from src.runtime import build_provider_config
-from src.subagents.investigators import (
-    external_exposure_analyst,
-    local_code_investigator,
-    remediation_planner,
-)
+from src.subagents.investigators import INVESTIGATORS
 from src.system_instructions import build_system_instructions
 from src.operations import audit_github_account, audit_github_repository
 from src.operations import scan_all_workspace_projects, scan_project_security
 from src.operations import (
+    scan_dependencies,
+    get_history,
     create_davinci_patch_ticket,
     create_remediation_plan,
     verify_remediation_plan,
@@ -53,6 +51,8 @@ def get_agent_config(
         "system_instructions": build_system_instructions(),
         "tools": [
             scan_project_security,
+            scan_dependencies,
+            get_history,
             scan_all_workspace_projects,
             audit_github_account,
             audit_github_repository,
@@ -64,11 +64,7 @@ def get_agent_config(
             verify_remediation_plan,
             create_davinci_patch_ticket,
         ],
-        "subagents": [
-            local_code_investigator,
-            external_exposure_analyst,
-            remediation_planner,
-        ],
+        "subagents": INVESTIGATORS,
         "capabilities": types.CapabilitiesConfig(
             enable_subagents=True,
             agent_behavior=types.AgentBehavior.INTERACTIVE,

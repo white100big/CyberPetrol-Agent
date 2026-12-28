@@ -48,3 +48,16 @@ uv run python -m src.cli audit-github --username OWNER --limit 0 --deep
 `full-patrol` 실행 후 `uv run python -m src.cli history --state all --limit 100`으로 확인합니다. `.agent_data/patrol.sqlite3`에 실행 이력과 규칙별 경보 묶음, 원본 대신 마스킹된 위치 정보를 저장합니다. 단독 검사 명령은 이력을 변경하지 않습니다.
 
 같은 대상과 파일의 동일 규칙을 한 묶음으로 셉니다. 경보 묶음 수와 개별 탐지 건수는 다릅니다. 완전한 정밀 재검사에서 더 이상 발견되지 않은 묶음을 종결하며, 재등장하면 다시 엽니다. 종결은 검사 규칙에 대한 판정이므로 외부 키의 유효성이나 폐기 여부는 담당자가 별도로 확인하세요. SNS는 검사 범위 제한으로 자동 종결하지 않습니다.
+
+## 의존성 공지 대조
+
+신뢰할 수 있는 OSV 형식 JSON 공지를 `.agent_data/advisories.json`에 준비합니다. 공지 객체 한 개, 배열, `vulns` 또는 `advisories` 배열을 지원합니다. `id`, `affected[].package`, 명시 버전이나 지원 버전 범위가 필요합니다. 공지 최신성은 담당자가 관리합니다. 기본 순찰은 공지 파일을 사용하지 않습니다.
+
+```powershell
+uv run python -m src.cli audit-deps sample
+uv run python -m src.cli full-patrol --dependencies --mode deep --local-only
+```
+
+작업 공간 내부의 프로젝트 루트에 있는 `uv.lock`, `requirements.txt`, `pyproject.toml`, `package-lock.json`을 지원합니다. PyPI의 PEP 440 버전과 npm의 SemVer를 대조하며 미확정 버전·지원하지 않는 범위는 미확인 상태로 둡니다. 목록 파일은 8 MiB, 공지 파일은 16 MiB까지 읽습니다. 패키지 설치와 외부 전송은 수행하지 않습니다. 공지 목록이 달라질 수 있어 경보를 자동 종결하지 않습니다.
+
+SDK는 키 보호, 로컬 코드, 의존성, GitHub, 개인정보, 조치 계획의 여섯 담당자에게 업무를 나눕니다. CLI의 검사와 이력 관리는 모델 없이 실행됩니다.

@@ -2,8 +2,9 @@
 
 from src.hooks.audit_log import audited
 from src import history
-from src.tools import github_security, local_security, plan_approve, reporting, sns_security
+from src.tools import dependencies, github_security, local_security, plan_approve, reporting, sns_security
 
+scan_dependencies = audited(dependencies.scan_dependencies)
 get_history = audited(history.history)
 scan_project_security = audited(local_security.scan_project_security)
 scan_all_workspace_projects = audited(local_security.scan_all_workspace_projects)
