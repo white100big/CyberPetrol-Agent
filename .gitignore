@@ -1,0 +1,29 @@
+# 환경 변수 및 개인 계정 목록 (절대 커밋 금지)
+.env
+.env.*
+!.env.example
+sns_targets.json
+*.pem
+*.key
+
+# Python / uv 가상환경
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 에이전트 런타임 데이터, 리포트, 승인 계획
+sessions/
+.agent_data/
+reports/
+plans/
+*.log
+*.db
+*.db-*
+*.sqlite*
+.security-*/
+prompt.md
+.gitignore.bak*
+*.egg-info/
+dist/
+build/

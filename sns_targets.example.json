@@ -1,0 +1,11 @@
+{
+  "description": "사이버수사대 경수(CyberPetrol)가 주기적으로 개인정보 노출 및 보안 링크를 점검할 SNS·공개 프로필 목록입니다. 이 파일을 sns_targets.json으로 복사해 실제 계정을 입력하세요.",
+  "targets": [
+    {
+      "name": "GitHub 프로필",
+      "platform": "github",
+      "url": "https://github.com/white100big",
+      "check_links": true
+    }
+  ]
+}
