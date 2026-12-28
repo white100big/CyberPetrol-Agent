@@ -8,6 +8,7 @@ from google.antigravity import Agent, types
 from google.antigravity.utils import interactive
 
 from src.config import Config
+from src import __version__
 from src.hooks.audit_log import AuditLogHook
 from src.hooks.credential_guard import CredentialGuardHook
 from src.hooks.guards import RateLimitHook, security_error_handler
@@ -19,16 +20,15 @@ from src.subagents.investigators import (
     remediation_planner,
 )
 from src.system_instructions import build_system_instructions
-from src.tools.github_security import audit_github_account, audit_github_repository
-from src.tools.local_security import scan_all_workspace_projects, scan_project_security
-from src.tools.plan_approve import (
-    apply_approved_gitignore_fix,
+from src.operations import audit_github_account, audit_github_repository
+from src.operations import scan_all_workspace_projects, scan_project_security
+from src.operations import (
     create_davinci_patch_ticket,
     create_remediation_plan,
     verify_remediation_plan,
 )
-from src.tools.reporting import generate_unified_security_report
-from src.tools.sns_security import audit_all_sns_targets, audit_sns_profile, load_sns_targets
+from src.operations import generate_unified_security_report
+from src.operations import audit_all_sns_targets, audit_sns_profile, load_sns_targets
 
 
 def get_agent_config(
@@ -37,7 +37,7 @@ def get_agent_config(
     provider: str | None = None,
     model: str | None = None,
 ):
-    """사이버수사대 경수 2.0 에이전트 설정 객체를 생성해 반환합니다 (Gemini/로컬LLM 공용)."""
+    """사이버수사대 경수 에이전트 설정 객체를 생성해 반환합니다 (Gemini/로컬LLM 공용)."""
     Config.ensure_directories()
 
     hooks_list = [
@@ -62,7 +62,6 @@ def get_agent_config(
             generate_unified_security_report,
             create_remediation_plan,
             verify_remediation_plan,
-            apply_approved_gitignore_fix,
             create_davinci_patch_ticket,
         ],
         "subagents": [
@@ -102,7 +101,7 @@ async def run_interactive(provider: str | None, model: str | None) -> None:
     config = get_agent_config(is_web=False, provider=provider, model=model)
     active_provider = provider or Config.AGENT_PROVIDER
     print(
-        f"🛡️ 사이버수사대 경수(CyberPetrol 2.0) 출동 "
+        f"🛡️ 사이버수사대 경수(CyberPetrol {__version__}) 출동 "
         f"(백엔드: {active_provider}, 감시구역: {Config.WORKSPACE_ROOT})"
     )
     await interactive.run_interactive_loop(config)

@@ -47,7 +47,7 @@ def _http_api_json(endpoint: str) -> tuple[bool, dict | list | str]:
     url = f"https://api.github.com/{endpoint.lstrip('/')}"
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "CyberPetrol-Agent/2.0",
+        "User-Agent": "CyberPetrol-Agent",
     }
     if Config.GITHUB_TOKEN:
         headers["Authorization"] = f"Bearer {Config.GITHUB_TOKEN}"

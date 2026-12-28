@@ -35,14 +35,12 @@ class Config:
     # 멀티 LLM 백엔드 설정 (gemini | ollama | lmstudio | litert)
     AGENT_PROVIDER: str = os.getenv("AGENT_PROVIDER", "gemini").strip().lower()
     MODEL_NAME: str = os.getenv("AGENT_MODEL", "").strip()
-    LOCAL_LLM_BASE_URL: str = os.getenv(
-        "LOCAL_LLM_BASE_URL", "http://localhost:11434/v1"
-    ).strip()
+    LOCAL_LLM_BASE_URL: str = os.getenv("LOCAL_LLM_BASE_URL", "").strip()
     LOCAL_LLM_MODEL: str = os.getenv("LOCAL_LLM_MODEL", "qwen2.5-coder:14b").strip()
     LITERT_MODEL_PATH: str = os.getenv("LITERT_MODEL_PATH", "").strip()
 
     # GitHub / SNS 점검 설정
-    GITHUB_USERNAME: str = os.getenv("GITHUB_USERNAME", "white100big").strip()
+    GITHUB_USERNAME: str = os.getenv("GITHUB_USERNAME", "").strip()
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "").strip()
     SNS_TARGETS_FILE: str = os.path.abspath(
         os.getenv("SNS_TARGETS_FILE", str(BASE_DIR / "sns_targets.json"))

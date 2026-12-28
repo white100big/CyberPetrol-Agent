@@ -30,7 +30,8 @@ class RateLimitHook(hooks.PreToolCallDecideHook):
 @hooks.on_tool_error
 async def security_error_handler(data: Exception) -> str | None:
     """보안 점검 도구 오류 발생 시 안전한 복구 가이드를 제공합니다."""
-    msg = str(data)
+    from src.hooks.audit_log import mask_text_secrets
+    msg = mask_text_secrets(str(data))
     if "403" in msg or "rate limit" in msg.lower():
         return "[외부 API 제한] GitHub 또는 대상 사이트 요청 한도에 도달했습니다. 잠시 후 재시도하거나 gh CLI 인증을 확인하세요."
     if "Permission" in msg or "WinError 5" in msg:

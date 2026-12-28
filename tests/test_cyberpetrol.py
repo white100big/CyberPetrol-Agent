@@ -10,6 +10,7 @@ from src.runtime import build_provider_config
 from src.tools.local_security import _mask_match, scan_project_security
 from src.tools.plan_approve import (
     apply_approved_gitignore_fix,
+    approve_remediation_plan,
     create_davinci_patch_ticket,
     create_remediation_plan,
     verify_remediation_plan,
@@ -51,9 +52,9 @@ def test_local_scanner_detects_env_without_gitignore_and_hardcoded_secret(tmp_pa
 
 def test_plan_and_approve_detects_file_tampering_and_applies_safely(tmp_path, monkeypatch):
     """Plan & Approve가 파일 변경 시 자동 무효화하고, 정상 승인 시에만 .gitignore를 보완하는지 검증합니다."""
+    monkeypatch.setattr(Config, "WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setattr(Config, "PLANS_DIR", str(tmp_path / "plans"))
     monkeypatch.setattr(Config, "REPORTS_DIR", str(tmp_path / "reports"))
-    Config.ensure_directories()
 
     gitignore = tmp_path / ".gitignore"
     gitignore.write_text("node_modules/\n", encoding="utf-8")
@@ -77,11 +78,16 @@ def test_plan_and_approve_detects_file_tampering_and_applies_safely(tmp_path, mo
 
     denied = json.loads(apply_approved_gitignore_fix(plan_id2, approved=False))
     assert denied["applied"] is False
+    assert not json.loads(apply_approved_gitignore_fix(plan_id2, approved=True))["applied"]
+    approval = json.loads(approve_remediation_plan(plan_id2, created2["plan"]["digest"]))
+    assert approval["approved"] is True
 
     applied = json.loads(apply_approved_gitignore_fix(plan_id2, approved=True))
     assert applied["applied"] is True
     assert ".env" in gitignore.read_text(encoding="utf-8")
-    assert (tmp_path / ".gitignore.bak").exists()
+    backup = Path(applied["backup_path"])
+    assert plan_id2 in backup.name
+    assert backup.read_text(encoding="utf-8") == "node_modules/\ndist/\n"
 
 
 def test_reporting_and_davinci_ticket_creation(tmp_path, monkeypatch):

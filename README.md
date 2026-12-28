@@ -1,16 +1,30 @@
-# 🛡️ 사이버수사대 경수 (CyberPetrol-Agent 2.0) — 자동화 사무실 보안실
+# CyberPetrol-Agent · 사이버수사대 경수
 
-`D:\Project\` 전체 로컬 프로젝트, GitHub 저장소, 공개 SNS 계정의 보안을 독립적으로 감사·리포팅·보완하는 보안 전담 AI 에이전트입니다.
+로컬 프로젝트, 지정한 GitHub 계정과 공개 프로필을 점검하고 한국어 보고서를 생성합니다. CLI는 모델 없이 실행할 수 있습니다. SDK와 MCP 연결 방법은 [호출 지침](SKILL.md), 버전별 변경은 [업그레이드 목록](CHANGELOG.md)을 참고하세요.
 
-## 핵심 보안 설계 원칙
-1. **직무 분리 & 최소 권한 (Read-Only 기본)**: 개발실(`Davinci-Agent`)과 완전 분리되어 임의 쉘 명령과 임의 파일 쓰기를 정책으로 차단합니다.
-2. **민감 정보 절대 마스킹**: 탐지된 시크릿·전화번호·이메일은 리포트와 감사 로그에 원문이 절대 노출되지 않습니다.
-3. **Plan & Approve (30분 TTL · SHA-256 해시 검증)**: `.gitignore` 보완 등 모든 변경은 계획서 승인 후에만 적용되며, 파일이 바뀌거나 30분이 지나면 자동 무효화됩니다.
-4. **개발실 협업 티켓**: 소스 코드 수정이 필요한 취약점은 `reports/patch_ticket_*.md`를 발행해 `Davinci-Agent`가 안전하게 수정하도록 연계합니다.
-5. **3계층 100% 호환**: Google Antigravity SDK (Gemini · Ollama · LM Studio · LiteRT) + MCP 서버 (Antigravity · Codex · Claude Code) + 순수 CLI.
+## 시작하기
 
-## 빠른 시작
-1. `.env.example`을 `.env`로, `sns_targets.example.json`을 `sns_targets.json`으로 복사하여 계정을 등록합니다.
-2. 통합 보안 순찰 실행: `.\.venv\Scripts\python.exe -m src.cli full-patrol`
-3. SDK 대화형 실행: `.\.venv\Scripts\python.exe -m src.main`
-4. 테스트 실행: `.\.venv\Scripts\pytest.exe`
+Python 3.10 이상과 uv를 준비합니다. 기존 가상환경이 있다면 그대로 사용합니다. `.env.example`을 참고해 작업 공간과 필요한 계정만 설정합니다. SNS는 `sns_targets.example.json`의 형식을 참고해 본인이 관리하는 대상만 `sns_targets.json`에 등록합니다.
+
+```powershell
+uv sync --extra dev
+uv run python -m src.cli --version
+uv run python -m src.cli full-patrol --local-only --root D:\Project
+uv run python -m src.cli full-patrol
+uv run python -m pytest -q
+```
+
+통합 순찰은 기본적으로 프로젝트당 150개까지 점검합니다. 단일 검사는 400개까지입니다. 기본 통합 모드에서 코드 패턴 검사는 꺼져 있습니다. 256 KiB 초과 파일, 읽기 실패, 한도 초과는 보고서에서 확인하세요. 결과는 `reports/`의 Markdown과 JSON으로 남습니다. 종료 코드 0은 요청한 검사의 완료, 1은 실패, 2는 부분 완료 또는 추가 확인 필요를 의미합니다. 발견 건수와 검사 완료 여부는 별개입니다.
+
+## 변경 승인
+
+SDK와 MCP는 계획만 작성할 수 있습니다. 로컬에서 사용자 권한으로 CLI를 실행해 계획의 대상, 변경 내역과 식별값을 확인하세요. 2.0의 대기 계획은 다시 만드세요.
+
+```powershell
+uv run python -m src.cli plan-create D:\Project\sample\.gitignore
+uv run python -m src.cli plan-verify PLAN_ID
+uv run python -m src.cli plan-approve PLAN_ID DIGEST
+uv run python -m src.cli plan-apply-gitignore PLAN_ID --approve
+```
+
+승인 권한은 로컬 CLI와 계획 저장소 접근 권한에 따릅니다. 같은 운영체제 계정을 공유하는 프로세스 간의 별도 사용자 인증 기능은 없습니다. 에이전트에 임의 셸과 계획 저장소 쓰기 권한을 함께 부여하지 마세요. 예시 설정은 자동 사용하지 않으며 외부 링크 요청은 기본으로 꺼져 있습니다. 탐지 규칙은 후보를 찾습니다. 공유 전에 출력물과 마스킹 범위를 확인하세요.

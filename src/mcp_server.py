@@ -7,16 +7,15 @@ except ImportError:
     # mcp 1.x 하위 호환
     from mcp.server.fastmcp import FastMCP as MCPServer
 
-from src.tools.github_security import audit_github_account, audit_github_repository
-from src.tools.local_security import scan_all_workspace_projects, scan_project_security
-from src.tools.plan_approve import (
-    apply_approved_gitignore_fix,
+from src.operations import audit_github_account, audit_github_repository
+from src.operations import scan_all_workspace_projects, scan_project_security
+from src.operations import (
     create_davinci_patch_ticket,
     create_remediation_plan,
     verify_remediation_plan,
 )
-from src.tools.reporting import generate_unified_security_report
-from src.tools.sns_security import audit_all_sns_targets, audit_sns_profile, load_sns_targets
+from src.operations import generate_unified_security_report
+from src.operations import audit_all_sns_targets, audit_sns_profile, load_sns_targets
 
 # MCP 서버 인스턴스 생성
 mcp = MCPServer("cyberpetrol-agent")
@@ -47,7 +46,7 @@ def cyberpetrol_audit_github_repo(owner: str, repo: str) -> str:
 
 
 @mcp.tool()
-def cyberpetrol_audit_sns_profile(url: str, platform: str = "web", check_links: bool = True) -> str:
+def cyberpetrol_audit_sns_profile(url: str, platform: str = "web", check_links: bool = False) -> str:
     """공개 SNS/웹 프로필 URL의 개인정보 노출과 위험 외부 링크를 점검합니다."""
     return audit_sns_profile(url, platform=platform, check_links=check_links)
 
@@ -81,12 +80,6 @@ def cyberpetrol_create_plan(
 def cyberpetrol_verify_plan(plan_id: str) -> str:
     """승인 계획서의 만료 및 대상 파일 무결성을 검증합니다."""
     return verify_remediation_plan(plan_id)
-
-
-@mcp.tool()
-def cyberpetrol_apply_gitignore_fix(plan_id: str, approved: bool = False) -> str:
-    """사용자 승인(approved=True)과 검증을 통과한 경우에만 .gitignore 보안 규칙을 적용합니다."""
-    return apply_approved_gitignore_fix(plan_id, approved=approved)
 
 
 @mcp.tool()

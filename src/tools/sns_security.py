@@ -1,9 +1,12 @@
 """SNS 및 공개 웹 프로필 안전 점검·개인정보 노출 스캐너."""
 
+import ipaddress
 import json
 from pathlib import Path
 import re
-from urllib.parse import urljoin, urlparse
+import socket
+from time import monotonic
+
 from bs4 import BeautifulSoup
 import httpx
 
@@ -69,241 +72,312 @@ def _mask_pii(value: str) -> str:
     return f"{value[:3]}****{value[-2:]}"
 
 
-def load_sns_targets(targets_file: str = "") -> str:
-    """등록된 SNS 보안 점검 대상 목록(sns_targets.json 또는 예시 파일)을 로드합니다."""
+MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_REDIRECTS = 3
+MAX_LINKS = 8
+MAX_REQUEST_SECONDS = 12
+
+
+def _read_targets(targets_file: str) -> dict:
+    """등록한 파일만 사용하고 예시 파일을 자동으로 읽지 않습니다."""
     path = Path(targets_file or Config.SNS_TARGETS_FILE)
-    fallback = Config.PROJECT_DIR / "sns_targets.example.json"
-
-    chosen = path if path.exists() else fallback
-    if not chosen.exists():
-        return json.dumps({"error": "SNS 점검 대상 설정 파일이 없습니다."}, ensure_ascii=False)
-
     try:
-        data = json.loads(chosen.read_text(encoding="utf-8"))
-        data["loaded_from"] = str(chosen)
-        return json.dumps(data, indent=2, ensure_ascii=False)
-    except (OSError, json.JSONDecodeError) as exc:
-        return json.dumps({"error": f"설정 파일 파싱 실패: {exc}"}, ensure_ascii=False)
+        if str(path).startswith(("\\\\", "//")):
+            raise ValueError
+        path = path.resolve()
+        roots = (Path(Config.PROJECT_DIR).resolve(), Path(Config.WORKSPACE_ROOT).resolve())
+        if path != Path(Config.SNS_TARGETS_FILE).resolve() and (
+            path.suffix.lower() != ".json" or not any(path.is_relative_to(root) for root in roots)
+        ):
+            return {"status": "failed", "error": "SNS 설정 경로가 허용 범위를 벗어났습니다."}
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {"status": "not_configured", "error": "SNS 점검 대상 파일이 없습니다."}
+    except (OSError, ValueError, RecursionError):
+        return {"status": "failed", "error": "SNS 설정 파일을 읽을 수 없습니다."}
+    if not isinstance(data, dict) or not isinstance(data.get("targets"), list):
+        return {"status": "failed", "error": "SNS 설정에 targets 배열이 필요합니다."}
+    if not data["targets"]:
+        return {"status": "not_configured", "error": "등록된 SNS 점검 대상이 없습니다."}
+    targets = []
+    for item in data["targets"]:
+        if not isinstance(item, dict):
+            targets.append({})
+            continue
+        targets.append({key: item[key] for key in ("name", "url", "platform", "check_links")
+                        if key in item and isinstance(item[key], (str, bool))})
+    return {"loaded_from": str(path), "targets": targets}
 
 
-def _is_safe_public_url(url: str) -> tuple[bool, str]:
-    """SSRF 방지를 위해 호스트의 DNS 해석 결과가 공인 IP인지 검증합니다."""
-    import ipaddress
-    import socket
+def load_sns_targets(targets_file: str = "") -> str:
+    """등록된 SNS 점검 대상 목록을 반환합니다."""
+    return json.dumps(_read_targets(targets_file), indent=2, ensure_ascii=False)
 
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False, f"허용되지 않는 URL 형식입니다: {url}"
-    host = parsed.hostname.lower()
-    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
-        return False, f"내부망/로컬 호스트 요청은 보안상 차단됩니다: {host}"
+
+class _BlockedDestination(ValueError):
+    """외부 요청 정책에 따라 검증하지 못한 목적지입니다."""
+
+
+class _IncompleteResponse(ValueError):
+    """공개 프로필 검사를 마칠 수 없는 응답입니다."""
+
+
+def _resolve_public_url(url: str) -> tuple[httpx.URL, str]:
+    """URL과 모든 주소를 검사하고 실제 접속에 사용할 공인 IP를 고정합니다."""
+    if not isinstance(url, str) or len(url) > 8192 or "\\" in url:
+        raise _BlockedDestination("올바른 공개 프로필 주소가 필요합니다.")
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                return False, f"내부망/예약 IP({ip}) 요청은 SSRF 방지를 위해 차단됩니다."
-    except OSError:
-        pass
-    return True, ""
+        parsed = httpx.URL(url)
+        host = parsed.raw_host.decode("ascii").rstrip(".")
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise _BlockedDestination("주소 형식을 확인하세요.") from exc
+    if (parsed.scheme not in ("https", "http") or parsed.userinfo or not host
+            or parsed.port is not None or "%" in host or host == "localhost"
+            or host.endswith((".localhost", ".local"))):
+        raise _BlockedDestination("기본 포트의 공개 HTTP/HTTPS 주소만 허용합니다.")
+    try:
+        port = 443 if parsed.scheme == "https" else 80
+        records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        addresses = [ipaddress.ip_address(info[4][0]) for info in records]
+    except (OSError, ValueError) as exc:
+        raise _BlockedDestination("목적지 공인 주소를 확인할 수 없습니다.") from exc
+    if not addresses or any(
+        not ip.is_global or ip.is_reserved or ip.is_multicast
+        or (ip.version == 6 and (ip.is_site_local or ip.ipv4_mapped is not None))
+        for ip in addresses
+    ):
+        raise _BlockedDestination("공인 주소가 아닌 목적지로의 요청을 차단했습니다.")
+    return parsed, str(addresses[0])
+
+
+def _read_html(response: httpx.Response, deadline: float) -> str:
+    """압축 해제를 거치지 않고 헤더 및 실제 수신 바이트를 모두 제한합니다."""
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise _IncompleteResponse("압축된 응답은 자동 검사하지 않습니다.")
+    length = response.headers.get("content-length")
+    if length and int(length) > MAX_RESPONSE_BYTES:
+        raise _IncompleteResponse("프로필 응답 크기 제한을 초과했습니다.")
+    body = bytearray()
+    for chunk in response.iter_raw():
+        if monotonic() >= deadline or len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+            raise _IncompleteResponse("프로필 수신 시간 또는 크기 제한을 초과했습니다.")
+        body.extend(chunk)
+    if not body.strip():
+        raise _IncompleteResponse("프로필 본문이 비어 있습니다.")
+    return body.decode(response.encoding or "utf-8", errors="replace")
+
+
+def _request_public(url: str, method: str = "GET") -> tuple[httpx.URL, int, str]:
+    """본문과 링크 모두 매 이동마다 같은 정책으로 검사하며 인증 정보는 전달하지 않습니다."""
+    deadline = monotonic() + (5 if method == "HEAD" else MAX_REQUEST_SECONDS)
+    for _ in range(MAX_REDIRECTS + 1):
+        target, address = _resolve_public_url(url)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise _IncompleteResponse("요청 시간 제한을 초과했습니다.")
+        headers = {
+            "Host": target.netloc.decode("ascii"),
+            "Accept-Encoding": "identity",
+            "User-Agent": "CyberPetrolSecurityAudit/2.1",
+        }
+        # 연결과 쿠키를 다른 호스트에 재사용하지 않고 원래 호스트로 인증서를 검증합니다.
+        with httpx.Client(timeout=remaining, trust_env=False, follow_redirects=False) as client:
+            with client.stream(
+                method, target.copy_with(host=address), headers=headers,
+                extensions={"sni_hostname": target.raw_host.decode("ascii")},
+            ) as response:
+                status = response.status_code
+                if response.has_redirect_location:
+                    destination = target.join(response.headers["location"])
+                    if target.scheme == "https" and destination.scheme == "http":
+                        raise _BlockedDestination("HTTPS에서 HTTP로의 이동은 허용하지 않습니다.")
+                    url = str(destination)
+                    continue
+                html = _read_html(response, deadline) if method == "GET" and status == 200 else ""
+                return target, status, html
+    raise _IncompleteResponse("프로필 주소 이동 횟수 제한을 초과했습니다.")
+
+
+def _check_external_links(
+    soup: BeautifulSoup, final: httpx.URL, findings: list[dict], check_links: bool, limit: int,
+) -> dict:
+    """외부 링크는 기본적으로 로컬에서만 분류하고 요청 여부와 실패 건수를 구분합니다."""
+    links = {}
+    for tag in soup.find_all("a", href=True):
+        try:
+            link = final.join(str(tag["href"]).strip())
+        except (ValueError, httpx.InvalidURL):
+            continue
+        if link.scheme in ("http", "https") and link.host and link.netloc != final.netloc:
+            links[str(link)] = link
+
+    checked = 0
+    unverified = 0
+    selected = list(links.values())[:min(MAX_LINKS, max(0, limit))]
+    for link in selected:
+        if link.scheme == "http":
+            findings.append({
+                "severity": "MEDIUM", "rule": "외부 링크에 비암호화 HTTP 사용",
+                "evidence": link.host, "recommendation": "HTTPS 링크로 교체하세요.",
+            })
+        if link.host in SHORTENER_DOMAINS:
+            findings.append({
+                "severity": "LOW", "rule": "단축 URL 링크 사용 감지",
+                "evidence": link.host, "recommendation": "최종 공식 URL 표기를 권장합니다.",
+            })
+        if check_links is not True:
+            continue
+        try:
+            _, status, _ = _request_public(str(link), "HEAD")
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError):
+            unverified += 1
+            continue
+        if status in (404, 410):
+            findings.append({
+                "severity": "MEDIUM", "rule": "연결되지 않는 외부 링크",
+                "evidence": f"{link.host} (HTTP {status})",
+                "recommendation": "링크가 유효한지 확인하세요.",
+            })
+        elif not 200 <= status < 300:
+            unverified += 1
+            continue
+        checked += 1
+    return {
+        "external_links_found": len(links),
+        "link_checks_enabled": check_links is True,
+        "links_checked": checked,
+        "links_unverified": unverified,
+        "links_skipped": len(links) - checked - unverified,
+    }
 
 
 def audit_sns_profile(
     url: str,
     platform: str = "web",
-    check_links: bool = True,
-    max_links_to_check: int = 8,
+    check_links: bool = False,
+    max_links_to_check: int = MAX_LINKS,
 ) -> str:
-    """공개 SNS/웹 프로필 URL의 개인정보 노출, 비보안 링크, 차단 상태를 점검합니다."""
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return json.dumps({"error": f"유효한 HTTP/HTTPS URL이 아닙니다: {url}"}, ensure_ascii=False)
+    """공개 프로필을 검사합니다. 외부 링크에 대한 추가 요청은 명시적 선택 시에만 합니다."""
+    result = {
+        "url": url, "platform": platform,
+        "platform_security_checklist": PLATFORM_CHECKLIST.get(platform.lower(), PLATFORM_CHECKLIST["blog"]),
+    }
+    try:
+        final, status, html = _request_public(url)
+        result.update(final_url=str(final), http_status=status)
+        lower_html = html.lower()
+        if status in (401, 403, 429) or any(tok in lower_html for tok in BLOCK_INDICATORS):
+            result.update(status="manual_check_required", reason="로그인 또는 보호 장벽으로 수동 확인이 필요합니다.")
+        elif status != 200:
+            result.update(status="unreachable", error=f"HTTP {status} 응답으로 프로필을 확인하지 못했습니다.")
+        else:
+            soup = BeautifulSoup(html, "html.parser")
+            if soup.find("input", attrs={"type": "password"}):
+                result.update(status="manual_check_required", reason="로그인 페이지를 수동 확인하세요.")
+            else:
+                result.update(_inspect_profile(soup, final, check_links, max_links_to_check))
+    except _BlockedDestination as exc:
+        result.update(status="blocked", blocked_ssrf=True, error=str(exc))
+    except _IncompleteResponse as exc:
+        result.update(status="unreachable", error=str(exc))
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, LookupError):
+        result.update(status="unreachable", error="공개 프로필을 가져오거나 해석할 수 없습니다.")
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
-    safe_ok, safe_err = _is_safe_public_url(url)
-    if not safe_ok:
-        return json.dumps({"error": safe_err, "blocked_ssrf": True}, ensure_ascii=False)
 
+def _inspect_profile(soup: BeautifulSoup, final: httpx.URL, check_links: bool, limit: int) -> dict:
+    """프로필 본문과 외부 링크를 검사하고 허용된 증거만 기록합니다."""
     findings: list[dict] = []
-    if parsed.scheme == "http":
+    if final.scheme == "http":
         findings.append({
-            "severity": "HIGH",
-            "rule": "프로필 URL에 HTTPS 미적용",
-            "evidence": url,
-            "recommendation": "HTTPS로 전환하여 전송 구간 암호화를 적용하세요.",
+            "severity": "HIGH", "rule": "프로필 URL에 HTTPS 미적용",
+            "evidence": final.host, "recommendation": "HTTPS로 전환하세요.",
         })
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CyberPetrolSecurityAudit/2.0",
-        "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8",
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+
+    title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
+    meta_desc = ""
+    meta_tag = soup.find("meta", attrs={"name": "description"})
+    if meta_tag and meta_tag.get("content"):
+        meta_desc = str(meta_tag["content"])
+
+    visible_text = " ".join(soup.get_text(" ", strip=True).split())
+    if not (visible_text or meta_desc or soup.find("a", href=True)):
+        return {"status": "manual_check_required", "reason": "공개 프로필 내용이 확인되지 않습니다."}
+    scan_corpus = f"{title}\n{meta_desc}\n{visible_text[:25000]}"
+
+    # 1. 개인정보 및 시크릿 노출 검사
+    seen_matches: set[str] = set()
+    for severity, rule_name, pattern in PII_PATTERNS:
+        for m in pattern.finditer(scan_corpus):
+            raw_val = m.group(0)
+            # 플랫폼 기본 시스템 이메일 등 노이즈 완화
+            if "noreply" in raw_val.lower() or "example.com" in raw_val.lower():
+                continue
+            masked = _mask_pii(raw_val)
+            key = f"{rule_name}:{masked}"
+            if key in seen_matches:
+                continue
+            seen_matches.add(key)
+            findings.append({
+                "severity": severity,
+                "rule": rule_name,
+                "evidence": masked,
+                "recommendation": "공개 프로필에서 불필요한 개인정보/민감 문자열 노출을 제거하거나 전용 비즈니스 채널로 분리하세요.",
+            })
+
+    link_stats = _check_external_links(soup, final, findings, check_links, limit)
+    incomplete = bool(
+        len(visible_text) > 25000 or link_stats["links_unverified"]
+        or (check_links is True and link_stats["links_skipped"])
+    )
+    return {
+        "status": "audited",
+        "partial": incomplete,
+        "text_truncated": len(visible_text) > 25000,
+        "page_title": title[:100],
+        "total_findings": len(findings),
+        "findings": findings,
+        **link_stats,
     }
-
-    try:
-        with httpx.Client(timeout=12.0, follow_redirects=False) as client:
-            current_url = url
-            resp = None
-            for _ in range(4):
-                ok_hop, hop_err = _is_safe_public_url(current_url)
-                if not ok_hop:
-                    return json.dumps({"error": hop_err, "blocked_ssrf": True}, ensure_ascii=False)
-                resp = client.get(current_url, headers=headers)
-                if resp.is_redirect and resp.headers.get("location"):
-                    current_url = urljoin(current_url, resp.headers["location"])
-                    continue
-                break
-            assert resp is not None
-            html = resp.text or ""
-            lower_html = html.lower()
-
-            # CAPTCHA/로그인 장벽 감지 시 우회하지 않고 정직하게 수동 점검 보고
-            if resp.status_code in (401, 403, 429) or any(tok in lower_html for tok in BLOCK_INDICATORS):
-                return json.dumps(
-                    {
-                        "url": url,
-                        "platform": platform,
-                        "status": "manual_check_required",
-                        "http_status": resp.status_code,
-                        "reason": "대상 플랫폼이 로그인 장벽 또는 봇/CAPTCHA 보호를 적용 중입니다. 우회하지 않고 수동 점검을 권장합니다.",
-                        "platform_security_checklist": PLATFORM_CHECKLIST.get(
-                            platform.lower(), PLATFORM_CHECKLIST["blog"]
-                        ),
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
-
-            soup = BeautifulSoup(html, "html.parser")
-            for tag in soup(["script", "style", "noscript"]):
-                tag.decompose()
-
-            title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
-            meta_desc = ""
-            meta_tag = soup.find("meta", attrs={"name": "description"})
-            if meta_tag and meta_tag.get("content"):
-                meta_desc = str(meta_tag["content"])
-
-            visible_text = " ".join(soup.get_text(" ", strip=True).split())
-            scan_corpus = f"{title}\n{meta_desc}\n{visible_text[:25000]}"
-
-            # 1. 개인정보 및 시크릿 노출 검사
-            seen_matches: set[str] = set()
-            for severity, rule_name, pattern in PII_PATTERNS:
-                for m in pattern.finditer(scan_corpus):
-                    raw_val = m.group(0)
-                    # 플랫폼 기본 시스템 이메일 등 노이즈 완화
-                    if "noreply" in raw_val.lower() or "example.com" in raw_val.lower():
-                        continue
-                    masked = _mask_pii(raw_val)
-                    key = f"{rule_name}:{masked}"
-                    if key in seen_matches:
-                        continue
-                    seen_matches.add(key)
-                    findings.append({
-                        "severity": severity,
-                        "rule": rule_name,
-                        "evidence": masked,
-                        "recommendation": "공개 프로필에서 불필요한 개인정보/민감 문자열 노출을 제거하거나 전용 비즈니스 채널로 분리하세요.",
-                    })
-
-            # 2. 외부 링크 안전성 점검
-            external_links: list[str] = []
-            for a_tag in soup.find_all("a", href=True):
-                href = urljoin(str(resp.url), str(a_tag["href"]).strip())
-                lp = urlparse(href)
-                if lp.scheme in ("http", "https") and lp.netloc and lp.netloc != parsed.netloc:
-                    if href not in external_links:
-                        external_links.append(href)
-
-            broken_links: list[dict] = []
-            for link in external_links[:max_links_to_check]:
-                lp = urlparse(link)
-                if lp.scheme == "http":
-                    findings.append({
-                        "severity": "MEDIUM",
-                        "rule": "외부 링크에 비암호화 HTTP 사용",
-                        "evidence": link[:100],
-                        "recommendation": "HTTPS 링크로 교체하세요.",
-                    })
-                if lp.netloc.lower() in SHORTENER_DOMAINS:
-                    findings.append({
-                        "severity": "LOW",
-                        "rule": "단축 URL 링크 사용 감지",
-                        "evidence": link[:100],
-                        "recommendation": "피싱 오인 방지 및 신뢰성을 위해 최종 공식 URL 표기를 권장합니다.",
-                    })
-                if check_links:
-                    try:
-                        r_link = client.head(link, headers=headers, timeout=5.0)
-                        if r_link.status_code >= 400 and r_link.status_code != 405:
-                            broken_links.append({"url": link[:100], "status": r_link.status_code})
-                    except httpx.HTTPError:
-                        pass
-
-            if broken_links:
-                findings.append({
-                    "severity": "MEDIUM",
-                    "rule": "깨진 외부 링크(도메인 탈취/사칭 위험) 감지",
-                    "evidence": json.dumps(broken_links, ensure_ascii=False),
-                    "recommendation": "접속 불가 링크를 제거하거나 유효한 공식 링크로 갱신하세요.",
-                })
-
-            return json.dumps(
-                {
-                    "url": url,
-                    "final_url": str(resp.url),
-                    "platform": platform,
-                    "status": "audited",
-                    "http_status": resp.status_code,
-                    "page_title": title[:100],
-                    "external_links_found": len(external_links),
-                    "total_findings": len(findings),
-                    "findings": findings,
-                    "platform_security_checklist": PLATFORM_CHECKLIST.get(
-                        platform.lower(), PLATFORM_CHECKLIST["blog"]
-                    ),
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-
-    except httpx.HTTPError as exc:
-        return json.dumps(
-            {
-                "url": url,
-                "platform": platform,
-                "status": "unreachable",
-                "error": str(exc),
-                "platform_security_checklist": PLATFORM_CHECKLIST.get(
-                    platform.lower(), PLATFORM_CHECKLIST["blog"]
-                ),
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
 
 
 def audit_all_sns_targets(targets_file: str = "") -> str:
-    """설정에 등록된 모든 SNS 및 공개 프로필을 일괄 보안 점검합니다."""
-    loaded = json.loads(load_sns_targets(targets_file))
+    """설정된 대상마다 점검 결과와 미확인 상태를 분리해 집계합니다."""
+    loaded = _read_targets(targets_file)
     if "error" in loaded:
-        return json.dumps(loaded, indent=2, ensure_ascii=False)
+        return json.dumps(loaded, ensure_ascii=False)
 
-    results: list[dict] = []
-    for item in loaded.get("targets", []):
-        res_raw = audit_sns_profile(
-            url=item.get("url", ""),
-            platform=item.get("platform", "web"),
-            check_links=bool(item.get("check_links", True)),
-        )
-        res = json.loads(res_raw)
-        res["target_name"] = item.get("name", item.get("url", ""))
-        results.append(res)
+    results = []
+    for item in loaded["targets"]:
+        platform = item.get("platform", "web")
+        url = item.get("url")
+        if not isinstance(url, str) or not url.strip() or not isinstance(platform, str):
+            result = {"status": "invalid_target", "error": "대상 설정 형식을 확인하세요."}
+        else:
+            result = json.loads(audit_sns_profile(
+                url=url, platform=platform, check_links=item.get("check_links") is True,
+            ))
+        result["target_name"] = item.get("name", url or "설정 오류")
+        results.append(result)
 
-    return json.dumps(
-        {
-            "loaded_from": loaded.get("loaded_from"),
-            "total_targets": len(results),
-            "results": results,
-        },
-        indent=2,
-        ensure_ascii=False,
-    )
+    audited = sum(item["status"] == "audited" for item in results)
+    manual = sum(item["status"] == "manual_check_required" for item in results)
+    failed = len(results) - audited - manual
+    if failed == len(results):
+        status = "failed"
+    elif manual or failed or any(item.get("partial") for item in results):
+        status = "partial"
+    else:
+        status = "complete"
+    return json.dumps({
+        "status": status,
+        "loaded_from": loaded["loaded_from"],
+        "total_targets": len(results),
+        "audited_targets": audited,
+        "manual_targets": manual,
+        "failed_targets": failed,
+        "results": results,
+    }, indent=2, ensure_ascii=False)

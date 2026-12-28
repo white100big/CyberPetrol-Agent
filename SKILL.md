@@ -1,6 +1,6 @@
 ---
 name: cyberpetrol-agent
-description: 자동화 사무실 보안실 총괄 감사관 사이버수사대 경수(CyberPetrol) 2.0. D:\Project 전체 프로젝트, GitHub 저장소, 공개 SNS 프로필의 보안·시크릿·개인정보 노출을 감사·리포팅하고 Plan & Approve 방식으로 안전하게 보완합니다. (Antigravity · Codex · 로컬 LLM 공용)
+description: 자동화 사무실 보안실 총괄 감사관 사이버수사대 경수(CyberPetrol). D:\Project 전체 프로젝트, GitHub 저장소, 공개 SNS 프로필의 보안·시크릿·개인정보 노출을 감사·리포팅하고 Plan & Approve 방식으로 안전하게 보완합니다. (Antigravity · Codex · 로컬 LLM 공용)
 ---
 
 # 사이버수사대 경수(CyberPetrol 2.0) 호출 지침
@@ -23,7 +23,7 @@ description: 자동화 사무실 보안실 총괄 감사관 사이버수사대 �
   ```
 - 단일 프로젝트 심층 스캔: `.\.venv\Scripts\python.exe -m src.cli scan-project 프로젝트명`
 - GitHub 계정 감사: `.\.venv\Scripts\python.exe -m src.cli audit-github`
-- 특정 GitHub 저장소 정밀 감사: `.\.venv\Scripts\python.exe -m src.cli audit-repo white100big 저장소명`
+- 특정 GitHub 저장소 정밀 감사: `.\.venv\Scripts\python.exe -m src.cli audit-repo 소유자 저장소명`
 - SNS 프로필 일괄 점검: `.\.venv\Scripts\python.exe -m src.cli audit-sns-all`
 
 ## 3. MCP 서버 연동 (Antigravity / Codex / Claude Code / LM Studio)

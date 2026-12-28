@@ -33,6 +33,5 @@ def build_policies() -> list:
         policy.allow("generate_unified_security_report", name="allow-report"),
         policy.allow("create_remediation_plan", name="allow-create-plan"),
         policy.allow("verify_remediation_plan", name="allow-verify-plan"),
-        policy.allow("apply_approved_gitignore_fix", name="allow-apply-gitignore"),
         policy.allow("create_davinci_patch_ticket", name="allow-patch-ticket"),
     ]

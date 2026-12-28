@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 
 from src.config import Config
@@ -83,35 +84,54 @@ def _is_placeholder(line: str, match_text: str) -> bool:
     return False
 
 
-def _safe_is_file(path: Path) -> bool:
-    """Windows/WSL 깨진 심볼릭 링크(WinError 1920 등)에서 예외 없이 파일 여부를 판별합니다."""
-    try:
-        return not path.is_symlink() and path.is_file()
-    except OSError:
-        return False
+SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+CERT_EXTENSIONS = {".pem", ".key", ".p12", ".pfx"}
 
 
-def _check_env_protection(project_dir: Path) -> list[dict]:
+def _linked(info: os.stat_result) -> bool:
+    """윈도우 정션을 포함한 재분석 지점과 심볼릭 링크는 따라가지 않습니다."""
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _check_root(path: Path) -> None:
+    """진입 경로의 상위 폴더까지 순서대로 확인합니다."""
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if _linked(info) or not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError
+
+
+def _coverage() -> dict:
+    return {
+        "eligible": 0, "scanned": 0, "skipped": 0, "failed": 0, "remaining": 0,
+        "excluded": 0, "reasons": {},
+    }
+
+
+def _record(coverage: dict, outcome: str, reason: str) -> None:
+    coverage[outcome] += 1
+    reasons = coverage["reasons"]
+    reasons[reason] = reasons.get(reason, 0) + 1
+
+
+def _check_env_protection(project_dir: Path, env_files: list[Path], coverage: dict) -> list[dict]:
     """.env 파일의 .gitignore 등록 여부 및 Git 추적 여부를 검사합니다."""
     findings: list[dict] = []
-    try:
-        entries = list(project_dir.iterdir())
-    except OSError:
-        return findings
-
-    env_files = [
-        p for p in entries
-        if (p.name == ".env" or p.name.startswith(".env."))
-        and not p.name.endswith(".example")
-        and _safe_is_file(p)
-    ]
     if not env_files:
         return findings
 
     gitignore_path = project_dir / ".gitignore"
     gitignore_text = ""
-    if gitignore_path.exists():
-        gitignore_text = gitignore_path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        info = gitignore_path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if _linked(info) or not stat.S_ISREG(info.st_mode):
+            raise OSError
+        gitignore_text = gitignore_path.read_text(encoding="utf-8")
 
     has_env_ignore = any(
         line.strip() in (".env", ".env*", ".env.*", "*.env")
@@ -119,7 +139,7 @@ def _check_env_protection(project_dir: Path) -> list[dict]:
         if line.strip() and not line.strip().startswith("#")
     )
 
-    if not gitignore_path.exists():
+    if info is None:
         findings.append({
             "severity": "HIGH",
             "category": "env_protection",
@@ -141,7 +161,14 @@ def _check_env_protection(project_dir: Path) -> list[dict]:
         })
 
     # Git 저장소라면 실제 .env가 Git에 추적(커밋)되고 있는지 검사
-    if (project_dir / ".git").exists():
+    git_path = project_dir / ".git"
+    try:
+        git_info = git_path.lstat()
+    except FileNotFoundError:
+        git_info = None
+    if git_info is not None and _linked(git_info):
+        raise OSError
+    if git_info is not None:
         for ef in env_files:
             try:
                 proc = subprocess.run(
@@ -161,18 +188,189 @@ def _check_env_protection(project_dir: Path) -> list[dict]:
                         "evidence": ef.name,
                         "recommendation": "즉시 키를 재발급(Rotate)하고 `git rm --cached` 및 이력 정리를 검토하세요.",
                     })
-            except (OSError, subprocess.SubprocessError):
-                pass
+                if proc.returncode not in (0, 1):
+                    _record(coverage, "failed", "git_query")
+                    continue
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                _record(coverage, "failed", "git_query")
+                continue
+            coverage["scanned"] += 1
+    else:
+        coverage["scanned"] += len(env_files)
 
     return findings
 
 
-def _resolve_project(project_name_or_path: str) -> Path:
-    """프로젝트명 또는 경로를 실제 Path 객체로 변환합니다."""
-    p = Path(project_name_or_path)
-    if p.is_absolute() and p.exists():
-        return p
-    return Path(Config.WORKSPACE_ROOT) / project_name_or_path
+def _scan_content(file_path: Path, content: str, include_code_risks: bool) -> list[dict]:
+    """한 파일에서 민감한 원문을 제외한 탐지 결과를 수집합니다."""
+    findings: list[dict] = []
+    lower_name = file_path.name.lower()
+    is_test_file = "test_" in lower_name or ".test." in lower_name or ".spec." in lower_name
+
+    for line_no, line in enumerate(content.splitlines(), start=1):
+        # 1. 시크릿 노출 스캔
+        for severity, rule_name, pattern in SECRET_RULES:
+            for match in pattern.finditer(line):
+                if _is_placeholder(line, match.group(0)):
+                    continue
+                findings.append({
+                    "severity": severity,
+                    "category": "hardcoded_secret",
+                    "rule": rule_name,
+                    "file": str(file_path),
+                    "line": line_no,
+                    "evidence": _mask_match(match.group(0)),
+                    "recommendation": "하드코딩된 키를 즉시 제거하고 .env 환경 변수로 분리한 뒤 키를 재발급하세요.",
+                })
+
+        # 2. 위험 코드 패턴 스캔
+        if include_code_risks and not is_test_file:
+            ext = file_path.suffix.lower()
+            for severity, rule_name, pattern, exts in CODE_RISK_RULES:
+                if ext in exts and pattern.search(line):
+                    findings.append({
+                        "severity": severity,
+                        "category": "code_risk",
+                        "rule": rule_name,
+                        "file": str(file_path),
+                        "line": line_no,
+                        "evidence": "위험 코드 패턴 일치 (원문은 민감 정보 보호를 위해 생략)",
+                        "recommendation": "안전한 파라미터화/대체 API로 리팩토링을 검토하세요.",
+                    })
+    return findings
+
+
+def _inventory(target: Path, coverage: dict):
+    """파일 수 한도에 도달해도 나머지 검사 대상 수를 파악합니다."""
+    def walk_error(_exc: OSError) -> None:
+        _record(coverage, "failed", "directory_read")
+
+    for root, dirs, files in os.walk(target, onerror=walk_error, followlinks=False):
+        allowed = []
+        for name in sorted(dirs, key=str.casefold):
+            if name in SKIP_DIRS or name.startswith(".venv"):
+                _record(coverage, "excluded", "excluded_directory")
+                continue
+            try:
+                if _linked((Path(root) / name).lstat()):
+                    _record(coverage, "excluded", "link")
+                    continue
+            except OSError:
+                _record(coverage, "failed", "directory_stat")
+                continue
+            allowed.append(name)
+        dirs[:] = allowed
+
+        for name in sorted(files, key=str.casefold):
+            path = Path(root) / name
+            lower = name.lower()
+            env = lower == ".env" or lower.startswith(".env.")
+            if env and lower.endswith(".example"):
+                _record(coverage, "excluded", "env_example")
+                continue
+            if not env and path.suffix.lower() not in SCAN_EXTENSIONS | CERT_EXTENSIONS:
+                _record(coverage, "excluded", "unsupported_type")
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                coverage["eligible"] += 1
+                _record(coverage, "failed", "file_stat")
+                continue
+            if _linked(info) or not stat.S_ISREG(info.st_mode):
+                _record(coverage, "excluded", "link" if _linked(info) else "special_file")
+                continue
+            coverage["eligible"] += 1
+            yield path, info.st_size, env
+
+
+def _inspect_project(target: Path, coverage: dict, findings: list, limit: int, code: bool) -> None:
+    env_files: list[Path] = []
+    text_scanned = 0
+    for path, size, is_env in _inventory(target, coverage):
+        if is_env:
+            if path.parent == target:
+                env_files.append(path)
+            else:
+                _record(coverage, "skipped", "nested_env")
+            continue
+
+        if path.suffix.lower() in CERT_EXTENSIONS:
+            findings.append({
+                "severity": "HIGH",
+                "category": "sensitive_file",
+                "rule": "민감 키/인증서 파일 감지",
+                "file": str(path),
+                "line": 0,
+                "evidence": path.name,
+                "recommendation": "키의 용도와 추적 여부를 확인하고 안전한 저장소로 옮기세요.",
+            })
+            coverage["scanned"] += 1
+            continue
+
+        if size > MAX_FILE_BYTES:
+            _record(coverage, "skipped", "oversized")
+            continue
+        if text_scanned >= limit:
+            _record(coverage, "remaining", "file_limit")
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+        except UnicodeError:
+            _record(coverage, "failed", "decode")
+            continue
+        except OSError:
+            _record(coverage, "failed", "file_read")
+            continue
+        findings.extend(_scan_content(path, content, code))
+        text_scanned += 1
+        coverage["scanned"] += 1
+
+    try:
+        findings.extend(_check_env_protection(target, env_files, coverage))
+    except (OSError, UnicodeError):
+        for _ in env_files:
+            _record(coverage, "failed", "env_protection")
+
+
+def _run_project(target: Path, limit: int, code: bool) -> dict:
+    coverage = _coverage()
+    findings = []
+    result = {
+        "project": target.name, "path": str(target),
+        "settings": {"max_files": limit, "max_file_bytes": MAX_FILE_BYTES, "include_code_risks": code},
+        "disabled_rules": [] if code else ["code_risk"],
+        "coverage": coverage,
+    }
+    if type(limit) is not int or limit < 1:
+        result["error"] = "파일 수 한도는 양의 정수여야 합니다."
+        _record(coverage, "failed", "invalid_limit")
+    else:
+        try:
+            _check_root(target)
+            _inspect_project(target, coverage, findings, limit, code)
+        except (OSError, ValueError):
+            result["error"] = "대상 경로를 확인할 수 없거나 지원하지 않는 링크 경로입니다."
+            _record(coverage, "failed", "project_path")
+
+    counts = dict.fromkeys(SEVERITIES, 0)
+    for item in findings:
+        counts[item["severity"]] += 1
+    findings.sort(key=lambda item: (SEVERITIES.index(item["severity"]), item["file"], item["line"]))
+
+    if coverage["failed"] and not coverage["scanned"]:
+        status = "failed"
+    elif not coverage["scanned"] or any(coverage[k] for k in ("skipped", "failed", "remaining")):
+        status = "partial"
+        if not coverage["eligible"]:
+            coverage["reasons"]["no_eligible_files"] = 1
+    else:
+        status = "complete"
+    result.update(
+        status=status, scanned_files=coverage["scanned"], summary=counts,
+        total_findings=len(findings), findings=findings,
+    )
+    return result
 
 
 def scan_project_security(
@@ -180,104 +378,9 @@ def scan_project_security(
     max_files: int = 400,
     include_code_risks: bool = True,
 ) -> str:
-    """단일 프로젝트의 시크릿 노출, .env 보호 상태, 위험 코드 패턴을 스캔해 JSON으로 반환합니다."""
-    target = _resolve_project(project_name_or_path)
-    if not target.exists() or not target.is_dir():
-        return json.dumps({"error": f"대상 프로젝트 경로가 존재하지 않습니다: {target}"}, ensure_ascii=False)
-
-    findings: list[dict] = []
-    findings.extend(_check_env_protection(target))
-
-    scanned_files = 0
-    for root, dirs, files in os.walk(target):
-        # 제외 디렉토리 및 .venv* 가상환경 폴더 필터링
-        dirs[:] = [
-            d for d in dirs
-            if d not in SKIP_DIRS and not d.startswith(".venv")
-        ]
-
-        for filename in files:
-            if scanned_files >= max_files:
-                break
-            file_path = Path(root) / filename
-
-            # 테스트 파일 및 예제 파일은 시크릿 오탐 방지를 위해 별도 표시
-            lower_name = filename.lower()
-            if lower_name.endswith((".pem", ".key", ".p12", ".pfx")):
-                findings.append({
-                    "severity": "HIGH",
-                    "category": "sensitive_file",
-                    "rule": "민감 키/인증서 파일 감지",
-                    "file": str(file_path),
-                    "line": 0,
-                    "evidence": filename,
-                    "recommendation": "프로젝트 내부에 보관하지 말고 안전한 금고로 이동하거나 .gitignore에 등록하세요.",
-                })
-                continue
-
-            if file_path.suffix.lower() not in SCAN_EXTENSIONS:
-                continue
-            # .env 자체는 시크릿 저장소가 정상이므로 코드 시크릿 스캔에서 제외 (보호 여부는 위에서 검사)
-            if lower_name == ".env" or lower_name.startswith(".env."):
-                continue
-
-            try:
-                if file_path.stat().st_size > MAX_FILE_BYTES:
-                    continue
-                content = file_path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-
-            scanned_files += 1
-            is_test_file = "test_" in lower_name or ".test." in lower_name or ".spec." in lower_name
-
-            for line_no, line in enumerate(content.splitlines(), start=1):
-                # 1. 시크릿 노출 스캔
-                for severity, rule_name, pattern in SECRET_RULES:
-                    for match in pattern.finditer(line):
-                        if _is_placeholder(line, match.group(0)):
-                            continue
-                        findings.append({
-                            "severity": severity,
-                            "category": "hardcoded_secret",
-                            "rule": rule_name,
-                            "file": str(file_path),
-                            "line": line_no,
-                            "evidence": _mask_match(match.group(0)),
-                            "recommendation": "하드코딩된 키를 즉시 제거하고 .env 환경 변수로 분리한 뒤 키를 재발급하세요.",
-                        })
-
-                # 2. 위험 코드 패턴 스캔
-                if include_code_risks and not is_test_file:
-                    ext = file_path.suffix.lower()
-                    for severity, rule_name, pattern, exts in CODE_RISK_RULES:
-                        if ext in exts and pattern.search(line):
-                            findings.append({
-                                "severity": severity,
-                                "category": "code_risk",
-                                "rule": rule_name,
-                                "file": str(file_path),
-                                "line": line_no,
-                                "evidence": "위험 코드 패턴 일치 (원문은 민감 정보 보호를 위해 생략)",
-                                "recommendation": "안전한 파라미터화/대체 API로 리팩토링을 검토하세요.",
-                            })
-
-        if scanned_files >= max_files:
-            break
-
-    counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
-    for item in findings:
-        sev = item.get("severity", "LOW")
-        counts[sev] = counts.get(sev, 0) + 1
-
-    result = {
-        "project": target.name,
-        "path": str(target),
-        "scanned_files": scanned_files,
-        "summary": counts,
-        "total_findings": len(findings),
-        "findings": findings[:80],
-    }
+    """단일 프로젝트를 검사하고 전체 탐지 결과와 검사 범위를 반환합니다."""
+    target = Path(Config.WORKSPACE_ROOT) / project_name_or_path
+    result = _run_project(target, max_files, include_code_risks)
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -286,56 +389,72 @@ def scan_all_workspace_projects(
     max_files_per_project: int = 150,
     include_code_risks: bool = False,
 ) -> str:
-    """D:\\Project 전체 하위 프로젝트를 순찰해 시크릿·.env 위험 현황을 집계합니다."""
-    root = Path(workspace_root or Config.WORKSPACE_ROOT)
-    if not root.exists():
-        return json.dumps({"error": f"작업 공간이 존재하지 않습니다: {root}"}, ensure_ascii=False)
-
-    project_dirs = sorted(
-        [p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")],
-        key=lambda p: p.name.lower(),
-    )
-
-    total_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
-    risky_projects: list[dict] = []
-    clean_count = 0
-
-    for proj in project_dirs:
-        raw = scan_project_security(
-            str(proj),
-            max_files=max_files_per_project,
-            include_code_risks=include_code_risks,
-        )
-        data = json.loads(raw)
-        if "error" in data:
-            continue
-
-        for sev, cnt in data["summary"].items():
-            total_counts[sev] = total_counts.get(sev, 0) + cnt
-
-        if data["total_findings"] > 0:
-            risky_projects.append({
-                "project": data["project"],
-                "path": data["path"],
-                "scanned_files": data["scanned_files"],
-                "summary": data["summary"],
-                "top_findings": data["findings"][:5],
-            })
-        else:
-            clean_count += 1
-
-    # 심각도가 높은 프로젝트 순으로 정렬
-    risky_projects.sort(
-        key=lambda x: (x["summary"]["CRITICAL"], x["summary"]["HIGH"], x["summary"]["MEDIUM"]),
-        reverse=True,
-    )
-
+    """프로젝트별 탐지 결과와 검사 완료 여부를 독립적으로 집계합니다."""
+    root = Path(workspace_root or Config.WORKSPACE_ROOT).absolute()
+    coverage = _coverage()
+    projects = []
     output = {
         "workspace_root": str(root),
-        "total_projects": len(project_dirs),
-        "clean_projects": clean_count,
-        "risky_projects_count": len(risky_projects),
-        "total_summary": total_counts,
-        "risky_projects": risky_projects,
+        "settings": {"max_files_per_project": max_files_per_project, "max_file_bytes": MAX_FILE_BYTES,
+                     "include_code_risks": include_code_risks},
+        "disabled_rules": [] if include_code_risks else ["code_risk"],
+        "coverage": coverage,
+        "projects": projects,
     }
+    try:
+        _check_root(root)
+        entries = sorted(root.iterdir(), key=lambda p: p.name.casefold())
+    except (OSError, ValueError):
+        output["error"] = "작업 공간을 열 수 없거나 지원하지 않는 링크 경로입니다."
+        _record(coverage, "failed", "workspace_path")
+        entries = []
+
+    for path in entries:
+        if path.name.startswith("."):
+            continue
+        try:
+            info = path.lstat()
+        except OSError:
+            _record(coverage, "failed", "project_stat")
+            continue
+        if _linked(info):
+            _record(coverage, "excluded", "link")
+        elif stat.S_ISDIR(info.st_mode):
+            projects.append(_run_project(path, max_files_per_project, include_code_risks))
+
+    counts = dict.fromkeys(SEVERITIES, 0)
+    risky = []
+    for data in projects:
+        for key in coverage:
+            if key != "reasons":
+                coverage[key] += data["coverage"][key]
+        for reason, number in data["coverage"]["reasons"].items():
+            coverage["reasons"][reason] = coverage["reasons"].get(reason, 0) + number
+        for sev in SEVERITIES:
+            counts[sev] += data["summary"][sev]
+        if data["total_findings"]:
+            risky.append({
+                **{k: data[k] for k in ("project", "path", "scanned_files", "summary", "status")},
+                "top_findings": data["findings"][:5],
+            })
+
+    risky.sort(key=lambda p: tuple(-p["summary"][s] for s in SEVERITIES))
+    complete = sum(p["status"] == "complete" for p in projects)
+    failed = sum(p["status"] == "failed" for p in projects)
+    if not projects or failed == len(projects):
+        status = "failed"
+        if not projects and "error" not in output:
+            output["error"] = "검사할 프로젝트를 찾지 못했습니다."
+            coverage["reasons"]["no_projects"] = 1
+    elif complete != len(projects) or coverage["failed"]:
+        status = "partial"
+    else:
+        status = "complete"
+
+    output.update(
+        status=status, total_projects=len(projects), complete_projects=complete,
+        partial_projects=len(projects) - complete - failed, failed_projects=failed,
+        clean_projects=sum(p["status"] == "complete" and not p["total_findings"] for p in projects),
+        risky_projects_count=len(risky), total_summary=counts, risky_projects=risky,
+    )
     return json.dumps(output, indent=2, ensure_ascii=False)

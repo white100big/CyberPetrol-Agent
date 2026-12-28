@@ -4,8 +4,8 @@
     {
       "name": "GitHub 프로필",
       "platform": "github",
-      "url": "https://github.com/white100big",
-      "check_links": true
+      "url": "https://github.com/YOUR_ACCOUNT",
+      "check_links": false
     }
   ]
 }
