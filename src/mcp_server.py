@@ -10,6 +10,7 @@ except ImportError:
 from src.operations import audit_github_account, audit_github_repository
 from src.operations import scan_all_workspace_projects, scan_project_security
 from src.operations import (
+    get_history,
     create_davinci_patch_ticket,
     create_remediation_plan,
     verify_remediation_plan,
@@ -19,6 +20,12 @@ from src.operations import audit_all_sns_targets, audit_sns_profile, load_sns_ta
 
 # MCP 서버 인스턴스 생성
 mcp = MCPServer("cyberpetrol-agent")
+
+
+@mcp.tool()
+def cyberpetrol_history(state: str = "open", limit: int = 100) -> str:
+    """최근 순찰 및 경보 이력을 조회합니다."""
+    return get_history(state, limit)
 
 
 @mcp.tool()

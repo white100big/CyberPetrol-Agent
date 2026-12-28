@@ -1,11 +1,13 @@
 """영역별 결과와 실행 상태를 모아 한 번의 순찰로 기록합니다."""
 
 import json
+import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
 from src import __version__, operations
 from src.hooks.audit_log import sanitize, record_event
+from src.history import record_run
 
 
 def _local(data):
@@ -87,8 +89,20 @@ def run_patrol(root="", username="", local_only=False, title="정기 통합 보�
     if any("audit_warning" in s for s in sources.values()) and status == "complete":
         status = "partial"
     result = {"run_id": run_id, "version": __version__, "status": status, "sources": states}
+    result["local_coverage"] = local.get("coverage", {})
+    result["mode"] = mode
+    try:
+        changes = record_run(result, sources, mode)
+        result["changes"] = changes
+        change_line = (f"이번 순찰의 경보 묶음 · 신규 {changes['new']} · 지속 {changes['ongoing']} · "
+                       f"재발 {changes['reopened']} · 재검증 종결 {changes['resolved']}")
+    except (sqlite3.Error, OSError):
+        change_line = "이력 저장 실패 · 이전 경보의 상태를 확인하세요."
+        result["history_warning"] = change_line
+        if status == "complete":
+            result["status"] = status = "partial"
     report = json.loads(operations.generate_unified_security_report(
-        local_summary=_section(local, _local), github_summary=_section(github, _github),
+        local_summary=change_line + "\n\n" + _section(local, _local), github_summary=_section(github, _github),
         sns_summary=_section(sns, _sns), report_title=f"[{status}] {title}",
     ))
     result.update(report)

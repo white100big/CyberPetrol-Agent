@@ -7,6 +7,7 @@ import sys
 from src.operations import audit_github_account, audit_github_repository
 from src.operations import scan_all_workspace_projects, scan_project_security
 from src.operations import (
+    get_history,
     approve_remediation_plan,
     apply_approved_gitignore_fix,
     create_remediation_plan,
@@ -40,6 +41,10 @@ def main() -> None:
     )
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_history = sub.add_parser("history", help="경보 상태와 최근 순찰 이력 조회")
+    p_history.add_argument("--state", choices=("all", "open", "resolved"), default="open")
+    p_history.add_argument("--limit", type=int, default=100)
 
     p_proj = sub.add_parser("scan-project", help="단일 프로젝트 심층 보안 스캔")
     p_proj.add_argument("project", help="프로젝트명 또는 절대 경로")
@@ -91,7 +96,9 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.command == "scan-project":
+    if args.command == "history":
+        _finish(get_history(args.state, args.limit))
+    elif args.command == "scan-project":
         _finish(scan_project_security(args.project, args.max_files, not args.no_code_risks, mode=args.mode))
     elif args.command == "scan-all":
         _finish(scan_all_workspace_projects(args.root, args.max_files,
